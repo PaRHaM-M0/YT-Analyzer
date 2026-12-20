@@ -16,11 +16,11 @@ python -m pip install --upgrade pip
 if errorlevel 1 goto failed
 python -m pip install -r requirements-dev.txt
 if errorlevel 1 goto failed
-python -m PyInstaller --noconfirm --clean --windowed --name YouTubeChannelAnalyzer --onefile --collect-all yt_dlp --collect-all PySide6 src\yt_analyzer.py
+python -m PyInstaller --noconfirm --clean --windowed --name YouTubeChannelAnalyzer --onedir --collect-all yt_dlp --collect-all PySide6 src\yt_analyzer.py
 if errorlevel 1 goto failed
 echo.
-echo Build complete: dist\YouTubeChannelAnalyzer.exe
-echo Copy this EXE and your .md channel list to the computer where you will use it.
+echo Build complete: dist\YouTubeChannelAnalyzer\YouTubeChannelAnalyzer.exe
+echo Keep the whole YouTubeChannelAnalyzer folder together and run the EXE inside it.
 pause
 exit /b 0
 :failed
