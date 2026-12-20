@@ -6,18 +6,13 @@ A Windows desktop app that analyzes up to the 100 most recent public videos for 
 
 The app is split into **code** and **dependencies** so code fixes do not require downloading the large Qt/runtime dependencies again:
 
-1. Download and extract `YouTubeAnalyzer-Code.zip`.
-2. Download the separate `YouTubeAnalyzer-Dependencies-Windows` artifact from the matching GitHub Actions run and extract it into the same folder, preserving its `dependencies\wheelhouse` path.
-3. Run `setup_dependencies.bat` once. It creates `.venv` and installs the local wheelhouse; if no wheelhouse is present, it installs dependencies from PyPI instead.
-4. Start the program with `run.bat`.
+1. Download `YouTubeAnalyzer-Code.zip` and the separate `YouTubeAnalyzer-Dependencies-Windows` artifact from the same GitHub Actions run.
+2. Select both ZIPs and extract them to the same parent directory. Both archives use the same top-level `YouTubeChannelAnalyzer` folder, so their contents merge into the intended locations: `src/` for code and `dependencies/wheelhouse/` for dependency wheels.
+3. Run `YouTubeChannelAnalyzer/run.bat`. It checks whether PySide6 and yt-dlp are already importable. If both are present, it launches immediately and downloads nothing. If a package is missing, it installs only that package, using the local wheelhouse first.
 
-For later code updates, replace only the `src` folder with the one from the updated code ZIP, then run `run.bat`. Keep `.venv` and `dependencies` in place. Re-run setup only when `requirements.txt` changes. Python 3.11 or newer is required.
+For future code updates, extract the new code ZIP to the same parent directory and let it replace the existing `src` files. Keep the `dependencies` folder. No large dependency download is needed for a code-only update. Python 3.11 or newer is required.
 
-## Optional standalone Windows build
-
-Double-click `build.bat` to create an onedir bundle in `dist\YouTubeChannelAnalyzer\`. Keep the whole folder together and run its `YouTubeChannelAnalyzer.exe`. This is convenient for a standalone copy, but it must be rebuilt when the app code changes. The onedir layout may reduce antivirus false positives compared with a single packed executable, but cannot guarantee that Microsoft Defender will not warn.
-
-GitHub Actions builds and smoke-tests the Windows app and publishes two separate artifacts: `YouTubeChannelAnalyzer-Windows` (standalone app) and `YouTubeAnalyzer-Dependencies-Windows` (one-time dependency wheelhouse). During a scan, the window shows timestamped activity, current channel/video stage, elapsed time, yt-dlp diagnostics, warnings, and stable error codes such as `YOUTUBE_RATE_LIMITED`, `NETWORK_TIMEOUT`, `VIDEO_PRIVATE_OR_RESTRICTED`, `CHANNEL_URL_INVALID`, and `YTDLP_EXTRACTION_ERROR`.
+The repository also builds a standalone Windows app for users who prefer an executable. The recommended split-package workflow above is smaller to update: the Python source ZIP is about 13 KB, while the dependency wheelhouse is a one-time download. GitHub Actions publishes the standalone app as `YouTubeChannelAnalyzer-Windows` and dependencies as `YouTubeAnalyzer-Dependencies-Windows`. During a scan, the window shows timestamped activity, current channel/video stage, elapsed time, yt-dlp diagnostics, warnings, and stable error codes such as `YOUTUBE_RATE_LIMITED`, `NETWORK_TIMEOUT`, `VIDEO_PRIVATE_OR_RESTRICTED`, `CHANNEL_URL_INVALID`, and `YTDLP_EXTRACTION_ERROR`.
 
 ## Reports
 

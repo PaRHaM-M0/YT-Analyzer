@@ -30,10 +30,8 @@ jobs:
       - name: Build a separate dependency wheelhouse
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dependency-package/dependencies/wheelhouse | Out-Null
-          python -m pip download --only-binary=:all: --dest dependency-package/dependencies/wheelhouse -r requirements.txt
-          Copy-Item requirements.txt dependency-package/requirements.txt
-          Copy-Item setup_dependencies.bat dependency-package/setup_dependencies.bat
+          New-Item -ItemType Directory -Force dependency-package/YouTubeChannelAnalyzer/dependencies/wheelhouse | Out-Null
+          python -m pip download --only-binary=:all: --dest dependency-package/YouTubeChannelAnalyzer/dependencies/wheelhouse -r requirements.txt
       - uses: actions/upload-artifact@v4
         with:
           name: YouTubeAnalyzer-Dependencies-Windows
