@@ -35,7 +35,7 @@ class TestPySide6Application(unittest.TestCase):
         self.assertEqual(self.window.windowTitle(), "YouTube Channel Analyzer")
 
     def test_cancel_button_exists_and_is_disabled_until_scan(self):
-        self.assertEqual(self.window.cancel_button.text(), "■  Cancel scan")
+        self.assertEqual(self.window.cancel_button.text(), "Cancel")
         self.assertFalse(self.window.cancel_button.isEnabled())
         self.assertTrue(self.window.start_button.isEnabled())
 
