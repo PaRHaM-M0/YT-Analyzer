@@ -21,7 +21,7 @@ jobs:
       - run: python -m PyInstaller --noconfirm --clean --windowed --name YouTubeChannelAnalyzer --onefile --collect-all yt_dlp --collect-all PySide6 src/yt_analyzer.py
       - name: Smoke-test the packaged executable
         shell: pwsh
-        run: .\\dist\\YouTubeChannelAnalyzer.exe --self-test
+        run: ./dist/YouTubeChannelAnalyzer.exe --self-test
       - uses: actions/upload-artifact@v4
         with:
           name: YouTubeChannelAnalyzer-Windows
