@@ -69,7 +69,7 @@ def parse_channels(markdown: str) -> list[Channel]:
 
 def format_duration(seconds: int | None) -> str:
     if seconds is None or seconds < 0:
-        return "نامشخص"
+        return "Unknown"
     seconds = int(seconds)
     hours, remainder = divmod(seconds, 3600)
     minutes, secs = divmod(remainder, 60)
@@ -123,32 +123,32 @@ def analyze_channel(videos: list[Video]) -> dict:
         if count:
             for day, occurrences in group.items():
                 weekday_score[day] += weight * occurrences / count
-    weekdays = [name for _, name in sorted(((score, ("دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه")[day]) for day, score in weekday_score.items() if score > 0), reverse=True)]
-    weekday_names = ("دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه")
+    weekdays = [name for _, name in sorted(((score, ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")[day]) for day, score in weekday_score.items() if score > 0), reverse=True)]
+    weekday_names = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
     if weekdays and max(weekday_score.values()) > 0:
         top_score = max(weekday_score.values())
         top_days = [weekday_names[i] for i, score in weekday_score.items() if score == top_score]
     else:
         top_days = []
-    cadence = "دادهٔ کافی برای برآورد نیست"
+    cadence = "Not enough data to estimate"
     if weighted_gap is not None:
         if weighted_gap <= 9:
-            cadence = f"تقریباً هر {max(1, round(weighted_gap))} روز"
+            cadence = f"About every {max(1, round(weighted_gap))} days"
         elif weighted_gap <= 18:
-            cadence = "تقریباً هر دو هفته"
+            cadence = "About every two weeks"
         elif weighted_gap <= 45:
-            cadence = "تقریباً ماهی یک‌بار"
+            cadence = "About once a month"
         elif weighted_gap <= 75:
-            cadence = "تقریباً هر دو ماه"
+            cadence = "About every two months"
         else:
-            cadence = f"با فاصلهٔ زیاد؛ حدود هر {round(weighted_gap)} روز"
+            cadence = f"Infrequent; about every {round(weighted_gap)} days"
     if len(intervals) >= 10:
         gaps = [gap for _, gap in intervals]
         median = sorted(gaps)[len(gaps) // 2]
         dispersion = sum(abs(g - median) for g in gaps) / len(gaps)
-        regularity = "نسبتاً منظم" if dispersion <= max(5, median * 0.6) else "متغير / نامنظم"
+        regularity = "Fairly regular" if dispersion <= max(5, median * 0.6) else "Variable / irregular"
     else:
-        regularity = "اطلاعات انتشار محدود است"
+        regularity = "Limited upload history"
     return {
         "weighted_duration": weighted_duration,
         "weighted_gap": weighted_gap,
@@ -162,7 +162,7 @@ def analyze_channel(videos: list[Video]) -> dict:
 
 
 def seconds_as_minutes(seconds: float | None) -> str:
-    return "نامشخص" if seconds is None else f"{seconds / 60:.1f} دقیقه"
+    return "Unknown" if seconds is None else f"{seconds / 60:.1f} min"
 
 
 def render_reports(channels: list[Channel], results: dict[str, list[Video]], errors: dict[str, str], out_dir: Path) -> tuple[Path, Path]:
@@ -170,32 +170,32 @@ def render_reports(channels: list[Channel], results: dict[str, list[Video]], err
     summary_path = out_dir / "channel_summaries.md"
     videos_path = out_dir / "all_videos.md"
     successful = sum(1 for channel in channels if results.get(channel.url))
-    summary = ["# گزارش تحلیل کانال‌های یوتیوب", "", f"- تاریخ ساخت گزارش: {date.today().isoformat()}", f"- تعداد کانال‌های ورودی: {len(channels)}", f"- کانال‌های دارای نتیجه: {successful}", f"- کانال‌های ناموفق/بدون ویدیو: {len(channels) - successful}", "- وزن‌دهی آمار: میانگین هر گروه × وزن گروه؛ ۱۵ ویدیوی جدیدتر وزن ۴، ۳۰ بعدی وزن ۳، ۳۰ بعدی وزن ۲ و ۲۵ قدیمی‌تر وزن ۱.", "- زمان‌ها بر اساس تاریخ انتشار عمومی گزارش‌شده توسط یوتیوب هستند؛ زمان ساعت/منطقهٔ زمانی در این گزارش تخمین زده نمی‌شود.", "", "---", ""]
-    listing = ["# فهرست ویدیوهای بررسی‌شده", "", f"- تاریخ ساخت گزارش: {date.today().isoformat()}", f"- تعداد کانال‌ها: {len(channels)}", "- ویدیوها برای هر کانال از جدیدترین به قدیمی‌ترین مرتب شده‌اند.", ""]
+    summary = ["# YouTube Channel Analysis Report", "", f"- Report generated: {date.today().isoformat()}", f"- Channels in input: {len(channels)}", f"- Channels with results: {successful}", f"- Failed or empty channels: {len(channels) - successful}", "- Weighting: cohort averages × tier weight; newest 15 videos = 4, next 30 = 3, next 30 = 2, oldest 25 = 1.", "- Dates are YouTube-reported public publication dates. Exact time of day and timezone are not estimated.", "", "---", ""]
+    listing = ["# Recent Videos by Channel", "", f"- Report generated: {date.today().isoformat()}", f"- Channels: {len(channels)}", "- Videos are listed newest first within each channel.", ""]
     for number, channel in enumerate(channels, 1):
         videos = results.get(channel.url, [])
         stats = analyze_channel(videos)
-        summary += [f"## {number}. {_md(channel.name)}", "", f"- **لینک کانال:** <{channel.url}>"]
+        summary += [f"## {number}. {_md(channel.name)}", "", f"- **Channel URL:** <{channel.url}>"]
         if channel.category:
-            summary.append(f"- **دسته‌بندی:** {_md(channel.category)}")
+            summary.append(f"- **Category:** {_md(channel.category)}")
         if channel.interest:
             summary.append(f"- **Interest Rate:** {_md(channel.interest)}")
-        weighted_gap_text = f"حدود {stats['weighted_gap']:.1f} روز" if stats['weighted_gap'] is not None else "نامشخص"
-        simple_gap_text = f"حدود {stats['simple_gap']:.1f} روز" if stats['simple_gap'] is not None else "نامشخص"
-        weekday_text = ', '.join(stats['top_days']) if stats['top_days'] else 'نامشخص'
-        summary += [f"- **ویدیوهای پیدا‌شده:** {len(videos)}", f"- **میانگین وزنی مدت ویدیو:** {seconds_as_minutes(stats['weighted_duration'])}", f"- **میانگین وزنی فاصلهٔ انتشار:** {weighted_gap_text}", f"- **میانگین سادهٔ فاصلهٔ انتشار (برای مقایسه):** {simple_gap_text}", f"- **روزهای پرتکرار با وزن‌دهی:** {weekday_text}", f"- **برآورد الگو:** {stats['cadence']}؛ {stats['regularity']}", ""]
+        weighted_gap_text = f"About {stats['weighted_gap']:.1f} days" if stats['weighted_gap'] is not None else "Unknown"
+        simple_gap_text = f"About {stats['simple_gap']:.1f} days" if stats['simple_gap'] is not None else "Unknown"
+        weekday_text = ', '.join(stats['top_days']) if stats['top_days'] else 'Unknown'
+        summary += [f"- **Videos found:** {len(videos)}", f"- **Weighted average video length:** {seconds_as_minutes(stats['weighted_duration'])}", f"- **Weighted average between uploads:** {weighted_gap_text}", f"- **Unweighted average between uploads (comparison):** {simple_gap_text}", f"- **Most common upload weekdays (weighted):** {weekday_text}", f"- **Estimated cadence:** {stats['cadence']} — {stats['regularity']}", ""]
         if channel.url in errors:
-            summary += [f"- **وضعیت:** خطا در دریافت اطلاعات — {_md(errors[channel.url])}", ""]
+            summary += [f"- **Status:** Could not retrieve data — {_md(errors[channel.url])}", ""]
         summary += ["---", ""]
-        listing += [f"## {number}. {_md(channel.name)}", "", f"**کانال:** <{channel.url}>  ", f"**ویدیوهای فهرست‌شده:** {len(videos)}", "", "| # | تاریخ انتشار | مدت | عنوان ویدیو |", "|---:|---|---:|---|"]
+        listing += [f"## {number}. {_md(channel.name)}", "", f"**Channel:** <{channel.url}>  ", f"**Videos listed:** {len(videos)}", "", "| # | Published | Duration | Video title |", "|---:|---|---:|---|"]
         for i, video in enumerate(videos, 1):
-            d = f"{video.upload_date[:4]}-{video.upload_date[4:6]}-{video.upload_date[6:8]}" if len(video.upload_date) == 8 else "نامشخص"
-            title = _md(video.title or "(بدون عنوان)")
+            d = f"{video.upload_date[:4]}-{video.upload_date[4:6]}-{video.upload_date[6:8]}" if len(video.upload_date) == 8 else "Unknown"
+            title = _md(video.title or "(Untitled)")
             target = video.url or ""
             linked_title = f"[{title}](<{target}>)" if target.startswith("https://") else title
             listing.append(f"| {i} | {d} | {format_duration(video.duration)} | {linked_title} |")
         if not videos and channel.url in errors:
-            listing += ["", f"> دریافت اطلاعات ناموفق بود: {_md(errors[channel.url])}"]
+            listing += ["", f"> Could not retrieve data: {_md(errors[channel.url])}"]
         listing += [""]
     summary_path.write_text("\n".join(summary), encoding="utf-8")
     videos_path.write_text("\n".join(listing), encoding="utf-8")

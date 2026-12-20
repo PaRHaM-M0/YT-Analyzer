@@ -46,4 +46,4 @@ def test_report_writes_two_markdown_files(tmp_path):
 def test_duration_format():
     assert format_duration(90) == "1:30"
     assert format_duration(3723) == "1:02:03"
-    assert format_duration(-1) == "نامشخص"
+    assert format_duration(-1) == "Unknown"

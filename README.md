@@ -1,34 +1,40 @@
 # YouTube Channel Analyzer
 
-برنامهٔ دسکتاپ ویندوز برای بررسی تا ۱۰۰ ویدیوی عمومی اخیر هر کانال یوتیوب و ساخت دو گزارش Markdown فارسی.
+A Windows desktop app that analyzes up to the 100 most recent public videos for each YouTube channel and creates two clean, English-language Markdown reports.
 
-## اجرای مستقیم از سورس
+## Run from source
 
-1. Python 3.11 یا جدیدتر نصب کنید.
-2. در ترمینال این دستورات را اجرا کنید:
+1. Install Python 3.11 or newer.
+2. From the project folder, run:
    ```bat
    py -m venv .venv
    .venv\Scripts\activate
    pip install -r requirements.txt
    python src\yt_analyzer.py
    ```
-3. فایل `.md` حاوی لینک کانال‌ها را انتخاب کنید و «شروع بررسی» را بزنید.
+3. Select your Markdown channel list, choose an output folder, and click **Start analysis**.
 
-## ساخت فایل اجرایی ویندوز
+## Build for Windows
 
-روی ویندوز، `build.bat` را دوبار کلیک کنید. اسکریپت محیط مجازی می‌سازد، وابستگی‌ها را نصب می‌کند و برنامه را در `dist\YouTubeChannelAnalyzer\` می‌سازد. کل پوشه را نگه دارید و فایل `YouTubeChannelAnalyzer.exe` داخل آن را اجرا کنید. از حالت one-dir استفاده شده تا فایل اجرایی با همهٔ وابستگی‌ها در یک فایل فشرده نشود؛ این کار ممکن است احتمال هشدار اشتباه آنتی‌ویروس را کمتر کند، اما تضمین نمی‌کند Defender هشدار ندهد. برای بیلد خودکار از GitHub Actions استفاده کنید.
+Double-click `build.bat`. It creates a virtual environment, installs dependencies, and builds an onedir app in `dist\YouTubeChannelAnalyzer\`. Keep the entire folder together and run `YouTubeChannelAnalyzer.exe` inside it. The onedir layout avoids packing every dependency into a single executable; it may reduce antivirus false positives compared with one-file packaging, but it cannot guarantee that Microsoft Defender will not warn.
 
-## خروجی
+GitHub Actions builds and smoke-tests the Windows app on pushes to this development branch. Open the workflow run and download the `YouTubeChannelAnalyzer-Windows` artifact.
 
-در پوشهٔ انتخاب‌شده ساخته می‌شوند:
+## Reports
 
-- `channel_summaries.md` — خلاصهٔ هر کانال، میانگین وزنی مدت و فاصله، روزهای پرتکرار و الگوی تقریبی.
-- `all_videos.md` — عنوان، تاریخ انتشار و مدت هر ویدیو، مرتب‌شده از جدیدترین برای هر کانال.
+The selected output folder receives:
 
-وزن گروهی آمار: ۱۵ ویدیوی جدیدتر (۴)، ۳۰ بعدی (۳)، ۳۰ بعدی (۲)، ۲۵ قدیمی‌تر (۱). وزن هر گروه روی میانگین همان گروه اعمال می‌شود تا تعداد ویدیوهای بیشتر در گروه‌های قدیمی باعث غالب‌شدن آن‌ها نشود. فاصلهٔ هر جفت انتشار به ویدیوی جدیدتر نسبت داده می‌شود.
+- `channel_summaries.md` — each channel's name, link, source-list category/interest label (when available), weighted average video length, weighted average gap between uploads, common upload weekdays, and estimated cadence.
+- `all_videos.md` — a section per channel, with up to 100 videos listed newest first. Each row includes the publication date, duration, linked video title, and sequence number.
 
-## ورودی و محدودیت‌ها
+All report headings, labels, statuses, and estimates are in English. Dates use `YYYY-MM-DD`. Durations use `M:SS` or `H:MM:SS`.
 
-فایل ورودی Markdown باید لینک‌های `youtube.com` داشته باشد. فرمت `**نام کانال** - https://www.youtube.com/@handle` پشتیبانی می‌شود؛ دسته‌بندی از تیترهای Markdown و Interest Rate از خطوط `Interest Rate: ...` خوانده می‌شود. یک نمونهٔ ورودی همراه بسته است.
+## Weighting
 
-برنامه فقط فراداده می‌گیرد و ویدیوها را دانلود نمی‌کند. دریافت داده به دسترس‌پذیری یوتیوب و سازگاری yt-dlp وابسته است؛ ممکن است یوتیوب موقتاً درخواست‌ها را محدود کند یا برای برخی کانال‌ها اطلاعات کامل ندهد. خطای هر کانال در گزارش ثبت می‌شود و پردازش کانال‌های بعدی ادامه پیدا می‌کند. اجرای بررسی ۱۰۳ کانال می‌تواند زمان‌بر باشد. عنوان/تاریخ/مدت‌ها از اطلاعات عمومی قابل‌دسترسی گرفته می‌شوند؛ تاریخ گزارش‌شده، تاریخ انتشار عمومی است و نه لزوماً لحظهٔ آپلود اولیه.
+Each cohort's mean is calculated, then cohort means are combined with weights: newest 15 videos = 4, next 30 = 3, next 30 = 2, oldest 25 = 1. This applies to duration and upload-gap estimates. Weekday frequencies use the same cohort weighting. Each gap is attributed to the newer video in its pair. The reports include both weighted and unweighted average upload gaps for comparison.
+
+## Input and limitations
+
+Choose a Markdown file containing YouTube links. The parser supports entries such as `**Channel name** - https://www.youtube.com/@handle`; it also reads category headings and `Interest Rate: ...` metadata when present. The app only retrieves public metadata—it does not download videos and does not require a paid API key.
+
+Retrieval depends on YouTube's public pages and yt-dlp compatibility. YouTube may rate-limit requests or change its pages; failures are reported per channel while the scan continues. Processing 103 channels may take a while. Reported dates are public publication dates, which may differ from the original upload time. Exact time-of-day estimates are intentionally omitted.

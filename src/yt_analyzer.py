@@ -34,7 +34,7 @@ class ScanWorker(QObject):
             errors: dict[str, str] = {}
             for i, channel in enumerate(self.channels, 1):
                 self.progress.emit(i - 1, len(self.channels), channel.name)
-                self.log.emit(f"[{i}/{len(self.channels)}] بررسی: {channel.name}")
+                self.log.emit(f"[{i}/{len(self.channels)}] Scanning: {channel.name}")
                 try:
                     opts = {
                         "quiet": True, "no_warnings": True, "ignoreerrors": True,
@@ -66,16 +66,16 @@ class ScanWorker(QObject):
                         vid = entry.get("id")
                         video_url = entry.get("webpage_url") or (f"https://www.youtube.com/watch?v={vid}" if vid else "")
                         upload_date = str(entry.get("upload_date") or "")
-                        found.append(Video(str(entry.get("title") or "(بدون عنوان)"), video_url, upload_date, int(entry["duration"]) if entry.get("duration") is not None else -1))
+                        found.append(Video(str(entry.get("title") or "(Untitled)"), video_url, upload_date, int(entry["duration"]) if entry.get("duration") is not None else -1))
                     results[channel.url] = found[:100]
                     if not found:
-                        errors[channel.url] = "کانال ویدیوی عمومی پیدا نکرد یا یوتیوب اطلاعاتی برنگرداند."
+                        errors[channel.url] = "No public videos were found, or YouTube returned no channel data."
                 except Exception as exc:
                     errors[channel.url] = f"{type(exc).__name__}: {str(exc)[:240]}"
                     results[channel.url] = []
-                    self.log.emit(f"  خطا: {errors[channel.url]}")
+                    self.log.emit(f"  Error: {errors[channel.url]}")
             p1, p2 = render_reports(self.channels, results, errors, self.output)
-            self.progress.emit(len(self.channels), len(self.channels), "پایان")
+            self.progress.emit(len(self.channels), len(self.channels), "Complete")
             self.done.emit(str(p1), str(p2))
         except Exception:
             self.failed.emit(traceback.format_exc())
@@ -90,36 +90,36 @@ class MainWindow(QMainWindow):
         self.thread: QThread | None = None
         root = QWidget()
         layout = QVBoxLayout(root)
-        intro = QLabel("فایل فهرست کانال‌های Markdown را انتخاب کنید. برنامه تا ۱۰۰ ویدیوی عمومی اخیر هر کانال را بررسی و دو گزارش Markdown می‌سازد.")
+        intro = QLabel("Choose a Markdown file containing YouTube channel links. The app checks up to the 100 most recent public videos per channel and creates two Markdown reports.")
         intro.setWordWrap(True)
         layout.addWidget(intro)
         row = QHBoxLayout()
         self.path_box = QLineEdit()
         self.path_box.setReadOnly(True)
-        self.path_box.setPlaceholderText("فایل .md را انتخاب کنید")
-        self.choose_btn = QPushButton("انتخاب فایل فهرست…")
+        self.path_box.setPlaceholderText("Select a .md file")
+        self.choose_btn = QPushButton("Choose channel list…")
         self.choose_btn.clicked.connect(self.choose_file)
         row.addWidget(self.path_box, 1)
         row.addWidget(self.choose_btn)
         layout.addLayout(row)
         outrow = QHBoxLayout()
-        outrow.addWidget(QLabel("پوشهٔ خروجی:"))
+        outrow.addWidget(QLabel("Output folder:"))
         self.out_box = QLineEdit(str(Path.home() / "YouTube-Reports"))
         outrow.addWidget(self.out_box, 1)
-        self.out_btn = QPushButton("انتخاب…")
+        self.out_btn = QPushButton("Browse…")
         self.out_btn.clicked.connect(self.choose_output)
         outrow.addWidget(self.out_btn)
         layout.addLayout(outrow)
         self.progress = QProgressBar()
         self.progress.setValue(0)
         layout.addWidget(self.progress)
-        self.status = QLabel("آماده")
+        self.status = QLabel("Ready")
         layout.addWidget(self.status)
         self.log_view = QTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setPlaceholderText("گزارش پیشرفت در اینجا نمایش داده می‌شود.")
+        self.log_view.setPlaceholderText("Progress and per-channel status will appear here.")
         layout.addWidget(self.log_view, 1)
-        self.start_btn = QPushButton("شروع بررسی")
+        self.start_btn = QPushButton("Start analysis")
         self.start_btn.setMinimumHeight(42)
         self.start_btn.clicked.connect(self.start_scan)
         layout.addWidget(self.start_btn)
@@ -127,31 +127,31 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def choose_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, "انتخاب فهرست کانال‌ها", "", "Markdown (*.md *.markdown);;همهٔ فایل‌ها (*.*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Select channel list", "", "Markdown files (*.md *.markdown);;All files (*.*)")
         if path:
             self.input_path = Path(path)
             self.path_box.setText(path)
 
     @Slot()
     def choose_output(self):
-        path = QFileDialog.getExistingDirectory(self, "انتخاب پوشهٔ خروجی", self.out_box.text())
+        path = QFileDialog.getExistingDirectory(self, "Select output folder", self.out_box.text())
         if path:
             self.out_box.setText(path)
 
     @Slot()
     def start_scan(self):
         if not self.input_path or not self.input_path.exists():
-            QMessageBox.warning(self, "فایل انتخاب نشده", "لطفاً فایل Markdown کانال‌ها را انتخاب کنید.")
+            QMessageBox.warning(self, "No input file", "Please select a Markdown file containing channel links.")
             return
         try:
             channels = parse_channels(self.input_path.read_text(encoding="utf-8-sig"))
         except Exception as exc:
-            QMessageBox.critical(self, "خطای خواندن فایل", str(exc))
+            QMessageBox.critical(self, "Could not read file", str(exc))
             return
         if not channels:
-            QMessageBox.warning(self, "کانالی پیدا نشد", "در فایل لینک youtube.com قابل‌شناسایی پیدا نشد.")
+            QMessageBox.warning(self, "No channels found", "No recognizable youtube.com links were found in the selected file.")
             return
-        answer = QMessageBox.question(self, "شروع بررسی", f"{len(channels)} کانال پیدا شد. بررسی هر کانال ممکن است چند ثانیه تا چند دقیقه طول بکشد. ادامه می‌دهید؟")
+        answer = QMessageBox.question(self, "Start analysis", f"Found {len(channels)} channels. Scanning may take several seconds to several minutes per channel. Continue?")
         if answer != QMessageBox.StandardButton.Yes:
             return
         self.start_btn.setEnabled(False)
@@ -183,17 +183,17 @@ class MainWindow(QMainWindow):
     def on_done(self, summary, videos):
         self.start_btn.setEnabled(True)
         self.choose_btn.setEnabled(True)
-        self.status.setText("گزارش‌ها آماده شدند")
-        self.log_view.append(f"\nگزارش خلاصه: {summary}\nفهرست ویدیوها: {videos}")
-        QMessageBox.information(self, "پایان بررسی", f"دو گزارش ساخته شد:\n\n{summary}\n{videos}")
+        self.status.setText("Reports are ready")
+        self.log_view.append(f"\nSummary report: {summary}\nVideo list: {videos}")
+        QMessageBox.information(self, "Analysis complete", f"The two reports have been created:\n\n{summary}\n{videos}")
 
     @Slot(str)
     def on_failed(self, details):
         self.start_btn.setEnabled(True)
         self.choose_btn.setEnabled(True)
-        self.status.setText("بررسی با خطا متوقف شد")
+        self.status.setText("Analysis stopped with an error")
         self.log_view.append(details)
-        QMessageBox.critical(self, "خطای برنامه", details[-1800:])
+        QMessageBox.critical(self, "Application error", details[-1800:])
 
 
 def main():
