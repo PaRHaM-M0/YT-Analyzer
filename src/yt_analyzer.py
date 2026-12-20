@@ -229,6 +229,10 @@ class AnalyzerApp(QMainWindow):
         self.verbose_check = QCheckBox("Detailed video-level log")
         self.verbose_check.setToolTip("Adds one metadata line per retrieved video. Use this when diagnosing a channel.")
         option_tools.addWidget(self.verbose_check, 1)
+        self.resume_check = QCheckBox("Resume completed channels from previous scan")
+        self.resume_check.setChecked(True)
+        self.resume_check.setToolTip("Reuse completed channel data for this input file and reports folder; failed channels are retried.")
+        options_layout.addWidget(self.resume_check)
         self.diagnostics_button = QPushButton("Diagnostics")
         self.diagnostics_button.setObjectName("ToolButton")
         self.diagnostics_button.clicked.connect(self._run_diagnostics)
@@ -260,7 +264,7 @@ class AnalyzerApp(QMainWindow):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         progress_layout.addWidget(self.progress_bar)
-        self.stats_label = QLabel("Channels: 0/0   ·   Videos: 0   ·   Errors: 0   ·   Elapsed: 00:00")
+        self.stats_label = QLabel("Channels: 0/0   ·   Videos: 0   ·   Errors: 0   ·   Unknown dates: 0   ·   Unknown durations: 0   ·   Elapsed: 00:00")
         self.stats_label.setStyleSheet(f"color: {DIM}; font-size: 8.5pt;")
         self.stats_label.setWordWrap(True)
         progress_layout.addWidget(self.stats_label)
@@ -503,7 +507,10 @@ class AnalyzerApp(QMainWindow):
         self.total_videos_found = 0
         self.channels_completed = 0
         self.error_count = 0
+        self.unknown_date_count = 0
+        self.unknown_duration_count = 0
         self.scan_started_at = time.monotonic()
+        checkpoint_path = core.scan_checkpoint_path(file_path, out_path, self.entries) if self.resume_check.isChecked() else None
         self.progress_bar.setValue(0)
         self.summary_path_label.setText("channel_summaries.md · Not generated yet")
         self.videos_path_label.setText("all_videos.md · Not generated yet")
@@ -515,8 +522,17 @@ class AnalyzerApp(QMainWindow):
             core.LEVEL_INFO,
             "SESSION_START",
             f"run_id={self.session_id} | channels={len(self.entries)} | "
-            f"input={self.source_name} | output={output_dir}",
+            f"input={self.source_name} | output={output_dir} | "
+            f"resume_checkpoint={checkpoint_path or 'disabled'}",
         )
+        if checkpoint_path is not None:
+            checkpoint_exists = Path(checkpoint_path).exists()
+            self._log(
+                core.LEVEL_INFO,
+                "RESUME_STATE",
+                "A matching previous scan state was found; completed channels will be reused and failed channels retried."
+                if checkpoint_exists else "No matching previous scan state was found; starting a fresh scan.",
+            )
         if self.parse_stats is not None:
             self._log(
                 core.LEVEL_INFO,
@@ -543,25 +559,33 @@ class AnalyzerApp(QMainWindow):
         )
         self.worker = threading.Thread(
             target=self._scan_worker,
-            args=(list(self.entries), str(out_path), cookies, verbose, self.source_name),
+            args=(list(self.entries), str(out_path), cookies, verbose, self.source_name, checkpoint_path),
             daemon=True,
             name="scan-worker",
         )
         self.worker.start()
 
-    def _scan_worker(self, entries, output_dir, cookies, verbose, source_name) -> None:
+    def _scan_worker(self, entries, output_dir, cookies, verbose, source_name, checkpoint_path) -> None:
         cancel = self.cancel_event
         def on_log(level, code, message):
             self.events.put(("log", (level, code, message)))
+        def on_result(index, result):
+            self.events.put(("channel_result", result))
         def on_progress(done, total, name, videos):
             self.events.put(("progress", (done, total, name, videos)))
         try:
             results = core.scan_all_channels(
                 entries, cookies_from_browser=cookies, verbose=verbose,
                 cancel_event=cancel, on_log=on_log, on_progress=on_progress,
+                on_result=on_result, checkpoint_path=checkpoint_path,
             )
             summaries = core.write_channel_summaries(results, output_dir, source_name=source_name)
             videos = core.write_all_videos(results, output_dir)
+            if checkpoint_path is not None and not (cancel and cancel.is_set()) and all(
+                result.status in (core.STATUS_OK, core.STATUS_PARTIAL) and not result.error_code
+                for result in results
+            ):
+                core.clear_scan_checkpoint(checkpoint_path)
             self.events.put(("finished", {
                 "results": results, "summaries": str(summaries), "videos": str(videos),
                 "cancelled": bool(cancel and cancel.is_set()),
@@ -585,6 +609,12 @@ class AnalyzerApp(QMainWindow):
                 break
             if kind == "log":
                 self._log(*payload)
+            elif kind == "channel_result":
+                result = payload
+                self.error_count += result.error_count or int(result.status == core.STATUS_ERROR or bool(result.error_code))
+                self.unknown_date_count += sum(video.upload_date is None for video in result.videos)
+                self.unknown_duration_count += sum(video.duration_seconds is None for video in result.videos)
+                self._update_stats(self.channels_completed, len(self.entries))
             elif kind == "progress":
                 done, total, name, videos = payload
                 self.channels_completed = done
@@ -609,6 +639,15 @@ class AnalyzerApp(QMainWindow):
         counts = {status: sum(r.status == status for r in results) for status in
                   (core.STATUS_OK, core.STATUS_PARTIAL, core.STATUS_ERROR, core.STATUS_CANCELLED, core.STATUS_SKIPPED)}
         total_videos = sum(len(r.videos) for r in results)
+        total_errors = sum(
+            result.error_count or int(result.status == core.STATUS_ERROR or bool(result.error_code))
+            for result in results
+        )
+        unknown_dates = sum(video.upload_date is None for result in results for video in result.videos)
+        unknown_durations = sum(video.duration_seconds is None for result in results for video in result.videos)
+        self.unknown_date_count = unknown_dates
+        self.unknown_duration_count = unknown_durations
+        self.error_count = total_errors
         self.summary_path_label.setText(f"channel_summaries.md · {payload['summaries']}")
         self.videos_path_label.setText(f"all_videos.md · {payload['videos']}")
         self._set_idle_state()
@@ -623,8 +662,9 @@ class AnalyzerApp(QMainWindow):
             f"run_id={self.session_id} | elapsed={elapsed:.1f}s | "
             f"channels_ok={counts[core.STATUS_OK]} | "
             f"channels_partial={counts[core.STATUS_PARTIAL]} | "
-            f"channels_error={counts[core.STATUS_ERROR]} | "
-            f"channels_skipped={counts[core.STATUS_SKIPPED]} | videos={total_videos}"
+            f"channels_error={counts[core.STATUS_ERROR]} | scan_errors={total_errors} | "
+            f"channels_skipped={counts[core.STATUS_SKIPPED]} | videos={total_videos} | "
+            f"unknown_dates={unknown_dates} | unknown_durations={unknown_durations}"
         )
         if payload["cancelled"]:
             self._set_status(f"Scan cancelled. Partial reports written ({total_videos} videos).", YELLOW)
@@ -646,7 +686,11 @@ class AnalyzerApp(QMainWindow):
     def _update_stats(self, done: int, total: int) -> None:
         elapsed = max(0, int(time.monotonic() - self.scan_started_at)) if self.scan_started_at else 0
         mins, secs = divmod(elapsed, 60)
-        self.stats_label.setText(f"Channels: {done}/{total}   ·   Videos: {self.total_videos_found}   ·   Errors: {self.error_count}   ·   Elapsed: {mins:02d}:{secs:02d}")
+        self.stats_label.setText(
+            f"Channels: {done}/{total}   ·   Videos: {self.total_videos_found}   ·   "
+            f"Errors: {self.error_count}   ·   Unknown dates: {self.unknown_date_count}   ·   "
+            f"Unknown durations: {self.unknown_duration_count}   ·   Elapsed: {mins:02d}:{secs:02d}"
+        )
 
     def _tick_timer(self) -> None:
         if self.scanning:

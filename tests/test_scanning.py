@@ -87,6 +87,7 @@ class TestScanChannel(unittest.TestCase):
         result = core.scan_channel(self.entry)
         self.assertEqual(result.status, core.STATUS_ERROR)
         self.assertEqual(result.error_code, "LOGIN_REQUIRED")
+        self.assertEqual(result.error_count, 1)
         # One channel-level extraction only; no per-video detail requests.
         self.assertEqual(len(FakeYDL.calls), 1)
 

@@ -46,6 +46,8 @@ class TestPySide6Application(unittest.TestCase):
         self.assertIsNotNone(self.window.log_view)
         self.assertIsNotNone(self.window.browser_combo)
         self.assertIsNotNone(self.window.diagnostics_button)
+        self.assertTrue(self.window.resume_check.isChecked())
+        self.assertIn("Unknown dates", self.window.stats_label.text())
         self.assertIn("channel_summaries.md", self.window.summary_path_label.text())
         self.assertIn("all_videos.md", self.window.videos_path_label.text())
 

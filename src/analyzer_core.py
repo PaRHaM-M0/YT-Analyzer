@@ -28,6 +28,9 @@ Design notes
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
 import shutil
 import threading
@@ -94,6 +97,7 @@ LEVEL_DEBUG = "debug"
 # Callback signatures used across the module.
 LogCallback = Callable[[str, str, str], None]  # (level, code, message)
 ProgressCallback = Callable[[int, int, str, int], None]  # (done, total, name, videos)
+ResultCallback = Callable[[int, "ChannelResult"], None]  # (1-based index, result)
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +153,7 @@ class ChannelResult:
     status: str = STATUS_SKIPPED
     error_code: str = ""
     error_message: str = ""
+    error_count: int = 0
     channel_title: str = ""
     notes: list[str] = field(default_factory=list)
 
@@ -529,6 +534,148 @@ def classify_error(message: str) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# Resumable scan checkpoint storage (outside the report folder)
+# ---------------------------------------------------------------------------
+
+
+CHECKPOINT_SCHEMA_VERSION = 1
+_CHECKPOINT_STATUSES = {STATUS_OK, STATUS_PARTIAL, STATUS_ERROR}
+
+
+def scan_checkpoint_path(
+    channel_file: str | Path,
+    output_dir: str | Path,
+    entries: list[ChannelEntry],
+) -> Path:
+    """Return a stable per-input/per-output checkpoint path in user data."""
+    source_digest = hashlib.sha256(Path(channel_file).read_bytes()).hexdigest()
+    channel_rows = [
+        (entry.name, entry.url, entry.category, entry.interest_rate)
+        for entry in entries
+    ]
+    channels_digest = hashlib.sha256(
+        json.dumps(channel_rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    output_identity = os.path.normcase(str(Path(output_dir).expanduser().resolve()))
+    checkpoint_key = hashlib.sha256(
+        f"{source_digest}:{channels_digest}:{output_identity}".encode("utf-8")
+    ).hexdigest()
+    base = os.environ.get("LOCALAPPDATA")
+    state_root = (
+        Path(base) if base else Path.home() / ".local" / "share"
+    ) / "YouTubeChannelAnalyzer" / "checkpoints"
+    return state_root / f"{checkpoint_key}.json"
+
+
+def _checkpoint_result_to_dict(index: int, result: ChannelResult) -> dict:
+    return {
+        "index": index,
+        "status": result.status,
+        "error_code": result.error_code,
+        "error_message": result.error_message,
+        "error_count": result.error_count,
+        "channel_title": result.channel_title,
+        "notes": result.notes,
+        "videos": [
+            {
+                "video_id": video.video_id,
+                "title": video.title,
+                "url": video.url,
+                "upload_date": video.upload_date.isoformat() if video.upload_date else None,
+                "duration_seconds": video.duration_seconds,
+            }
+            for video in result.videos
+        ],
+    }
+
+
+def save_scan_checkpoint(
+    checkpoint_path: str | Path,
+    results_by_index: dict[int, ChannelResult],
+) -> None:
+    """Atomically persist completed channel results for crash-safe resumption."""
+    path = Path(checkpoint_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": CHECKPOINT_SCHEMA_VERSION,
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "results": [
+            _checkpoint_result_to_dict(index, result)
+            for index, result in sorted(results_by_index.items())
+            if result.status in _CHECKPOINT_STATUSES
+        ],
+    }
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+    try:
+        with temp_path.open("w", encoding="utf-8", newline="\n") as stream:
+            json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, path)
+    finally:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def load_scan_checkpoint(
+    checkpoint_path: str | Path,
+    entries: list[ChannelEntry],
+) -> dict[int, ChannelResult]:
+    """Load checkpoint results, validating schema, indices and field types."""
+    path = Path(checkpoint_path)
+    if not path.exists():
+        return {}
+    with path.open("r", encoding="utf-8") as stream:
+        payload = json.load(stream)
+    if payload.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
+        raise ValueError("Checkpoint version is not supported.")
+    loaded: dict[int, ChannelResult] = {}
+    for item in payload.get("results", []):
+        index = int(item["index"])
+        if index < 0 or index >= len(entries) or index in loaded:
+            raise ValueError("Checkpoint contains an invalid channel index.")
+        status = str(item.get("status", ""))
+        if status not in _CHECKPOINT_STATUSES:
+            raise ValueError("Checkpoint contains an invalid channel status.")
+        videos: list[VideoInfo] = []
+        for raw_video in item.get("videos", []):
+            raw_date = raw_video.get("upload_date")
+            upload_date = date.fromisoformat(raw_date) if raw_date else None
+            raw_duration = raw_video.get("duration_seconds")
+            duration = int(raw_duration) if raw_duration is not None else None
+            videos.append(
+                VideoInfo(
+                    video_id=str(raw_video["video_id"]),
+                    title=str(raw_video.get("title") or UNKNOWN),
+                    url=str(raw_video.get("url") or ""),
+                    upload_date=upload_date,
+                    duration_seconds=duration,
+                )
+            )
+        loaded[index] = ChannelResult(
+            entry=entries[index],
+            videos=videos,
+            status=status,
+            error_code=str(item.get("error_code") or ""),
+            error_message=str(item.get("error_message") or ""),
+            error_count=max(0, int(item.get("error_count", 0))),
+            channel_title=str(item.get("channel_title") or ""),
+            notes=[str(note) for note in item.get("notes", [])],
+        )
+    return loaded
+
+
+def clear_scan_checkpoint(checkpoint_path: str | Path) -> None:
+    """Remove persisted resume state after a fully successful scan or reset."""
+    try:
+        Path(checkpoint_path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # yt-dlp scanning
 # ---------------------------------------------------------------------------
 
@@ -709,6 +856,7 @@ def scan_channel(
 
     if not YTDLP_AVAILABLE:
         result.status = STATUS_ERROR
+        result.error_count = 1
         result.error_code = "MISSING_DEPENDENCY"
         result.error_message = (
             "yt-dlp is not installed. Run setup_dependencies.bat first."
@@ -770,6 +918,7 @@ def scan_channel(
             return result
         code, friendly = classify_error(str(error))
         result.status = STATUS_ERROR
+        result.error_count = 1
         result.error_code = code
         result.error_message = friendly
         result.notes.append(f"Raw error: {str(error)[:300]}")
@@ -782,6 +931,7 @@ def scan_channel(
         raw = logger.errors[0] if logger.errors else "No data returned by yt-dlp."
         code, friendly = classify_error(raw)
         result.status = STATUS_ERROR
+        result.error_count = max(1, len(logger.errors))
         result.error_code = code
         result.error_message = friendly
         result.notes.append(f"Raw error: {raw[:300]}")
@@ -806,6 +956,7 @@ def scan_channel(
         raw = logger.errors[0] if logger.errors else "No videos found on the channel."
         code, friendly = classify_error(raw)
         result.status = STATUS_ERROR
+        result.error_count = max(1, len(logger.errors))
         result.error_code = code
         result.error_message = friendly
         result.notes.append(f"Raw error: {raw[:300]}")
@@ -838,6 +989,7 @@ def scan_channel(
         first = logger.errors[0]
         code, friendly = classify_error(first)
         result.status = STATUS_PARTIAL
+        result.error_count = len(logger.errors)
         result.error_code = code
         result.error_message = friendly
         result.notes.append(
@@ -861,6 +1013,9 @@ def scan_all_channels(
     cancel_event: Optional[threading.Event] = None,
     on_log: Optional[LogCallback] = None,
     on_progress: Optional[ProgressCallback] = None,
+    on_result: Optional[ResultCallback] = None,
+    checkpoint_path: Optional[str | Path] = None,
+    resume_results: Optional[dict[int, ChannelResult]] = None,
 ) -> list[ChannelResult]:
     """
     Scan every channel in order, emitting log/progress events.
@@ -869,18 +1024,50 @@ def scan_all_channels(
     GUI code must marshal it through a queue.  ``on_progress`` receives
     ``(done, total, current_channel_name, total_videos_found)``.
     """
+    completed = dict(resume_results or {})
+    if checkpoint_path is not None and resume_results is None:
+        completed.update(load_scan_checkpoint(checkpoint_path, entries))
     results: list[ChannelResult] = []
     total = len(entries)
-    videos_found = 0
+    videos_found = sum(
+        len(result.videos) for result in completed.values()
+        if result.status in (STATUS_OK, STATUS_PARTIAL)
+    )
+    done_count = 0
     cancelled = False
 
-    for index, entry in enumerate(entries, start=1):
+    for zero_index, entry in enumerate(entries):
+        index = zero_index + 1
+        previous = completed.get(zero_index)
+        previous_is_complete = previous is not None and (
+            previous.status == STATUS_OK or
+            (previous.status == STATUS_PARTIAL and not previous.error_code)
+        )
+        if previous_is_complete:
+            results.append(previous)
+            done_count += 1
+            if on_log is not None:
+                on_log(LEVEL_INFO, "RESUME_SKIP", f"Channel {index}/{total} | {entry.name} | restored from previous scan")
+            if on_result is not None:
+                on_result(index, previous)
+            if on_progress is not None:
+                on_progress(done_count, total, entry.name, videos_found)
+            continue
         if cancelled or (cancel_event is not None and cancel_event.is_set()):
             cancelled = True
-            skipped = ChannelResult(entry=entry)
-            skipped.status = STATUS_SKIPPED
-            skipped.error_message = "Not scanned (scan was cancelled)."
-            results.append(skipped)
+            if previous is not None:
+                results.append(previous)
+                videos_found += len(previous.videos) if previous.status not in (STATUS_OK, STATUS_PARTIAL) else 0
+                done_count += 1
+                if on_result is not None:
+                    on_result(index, previous)
+                if on_progress is not None:
+                    on_progress(done_count, total, entry.name, videos_found)
+            else:
+                skipped = ChannelResult(entry=entry)
+                skipped.status = STATUS_SKIPPED
+                skipped.error_message = "Not scanned (scan was cancelled)."
+                results.append(skipped)
             continue
 
         channel_started = time.monotonic()
@@ -903,13 +1090,18 @@ def scan_all_channels(
         )
         elapsed = time.monotonic() - channel_started
         results.append(result)
+        completed[zero_index] = result
+        if result.status != STATUS_CANCELLED and checkpoint_path is not None:
+            save_scan_checkpoint(checkpoint_path, completed)
         videos_found += len(result.videos)
+        done_count += 1
         dated_count = sum(video.upload_date is not None for video in result.videos)
         duration_count = sum(video.duration_seconds is not None for video in result.videos)
         summary = (
             f"Channel {index}/{total} | status={result.status} | "
             f"videos={len(result.videos)} | dates={dated_count}/{len(result.videos)} | "
-            f"durations={duration_count}/{len(result.videos)} | elapsed={elapsed:.1f}s"
+            f"durations={duration_count}/{len(result.videos)} | errors={result.error_count} | "
+            f"elapsed={elapsed:.1f}s"
         )
 
         if result.status == STATUS_CANCELLED:
@@ -934,8 +1126,10 @@ def scan_all_channels(
                     f"{entry.name} | {summary} | {result.error_message}",
                 )
 
+        if on_result is not None:
+            on_result(index, result)
         if on_progress is not None:
-            on_progress(index, total, entry.name, videos_found)
+            on_progress(done_count, total, entry.name, videos_found)
 
     return results
 
@@ -1133,6 +1327,16 @@ def write_channel_summaries(
 
     counts = _status_counts(results)
     total_videos = sum(len(r.videos) for r in results)
+    unknown_dates = sum(video.upload_date is None for result in results for video in result.videos)
+    unknown_durations = sum(video.duration_seconds is None for result in results for video in result.videos)
+    error_channels = sum(
+        result.status == STATUS_ERROR or bool(result.error_code)
+        for result in results
+    )
+    total_scan_errors = sum(
+        result.error_count or int(result.status == STATUS_ERROR or bool(result.error_code))
+        for result in results
+    )
     lines: list[str] = []
     lines.append("# YouTube Channel Summaries")
     lines.append("")
@@ -1142,13 +1346,16 @@ def write_channel_summaries(
     lines.append(f"- Channels in list: {len(results)}")
     lines.append(f"- Channels scanned OK: {counts[STATUS_OK]}")
     lines.append(f"- Channels partial: {counts[STATUS_PARTIAL]}")
-    lines.append(f"- Channels with errors: {counts[STATUS_ERROR]}")
+    lines.append(f"- Channels with errors: {error_channels}")
+    lines.append(f"- Scan errors: {total_scan_errors}")
     if counts[STATUS_CANCELLED] or counts[STATUS_SKIPPED]:
         lines.append(
             f"- Channels not scanned (cancelled): "
             f"{counts[STATUS_CANCELLED] + counts[STATUS_SKIPPED]}"
         )
     lines.append(f"- Total videos collected: {total_videos:,}")
+    lines.append(f"- Videos with Unknown upload date: {unknown_dates:,}")
+    lines.append(f"- Videos with Unknown duration: {unknown_durations:,}")
     lines.append("")
     lines.append(
         "Analysis uses the newest 100 videos per channel, grouped as "
@@ -1252,11 +1459,16 @@ def write_all_videos(
 
     total_videos = sum(len(r.videos) for r in results)
     channels_with_videos = sum(1 for r in results if r.videos)
+    unknown_dates = sum(video.upload_date is None for result in results for video in result.videos)
+    unknown_durations = sum(video.duration_seconds is None for result in results for video in result.videos)
     lines: list[str] = []
     lines.append("# All Videos")
     lines.append("")
     lines.append(f"- Generated: {_generated_stamp()}")
     lines.append(f"- Total videos: {total_videos:,} across {channels_with_videos} channel(s)")
+    lines.append(f"- Videos with Unknown upload date: {unknown_dates:,}")
+    lines.append(f"- Videos with Unknown duration: {unknown_durations:,}")
+    lines.append(f"- Scan errors: {sum(result.error_count or int(result.status == STATUS_ERROR or bool(result.error_code)) for result in results)}")
     lines.append("")
 
     for result in results:
@@ -1315,6 +1527,10 @@ __all__ = [
     "classify_error",
     "scan_channel",
     "scan_all_channels",
+    "scan_checkpoint_path",
+    "save_scan_checkpoint",
+    "load_scan_checkpoint",
+    "clear_scan_checkpoint",
     "assign_weights",
     "compute_weighted_stats",
     "format_duration",
