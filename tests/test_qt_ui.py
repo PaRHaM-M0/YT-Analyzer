@@ -1,0 +1,65 @@
+"""Offscreen smoke tests for the PySide6 desktop UI."""
+import os
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+try:
+    from PySide6.QtWidgets import QApplication, QMainWindow
+    from yt_analyzer import AnalyzerApp
+    QT_IMPORT_ERROR = None
+except ImportError as exc:  # some Linux runners lack Qt's system OpenGL library
+    QApplication = QMainWindow = AnalyzerApp = None
+    QT_IMPORT_ERROR = str(exc)
+
+
+@unittest.skipIf(QT_IMPORT_ERROR is not None, f"PySide6 GUI cannot load in this OS image: {QT_IMPORT_ERROR}")
+class TestPySide6Application(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qt_app = QApplication.instance() or QApplication(["YouTube Channel Analyzer tests"])
+
+    def setUp(self):
+        self.window = AnalyzerApp()
+
+    def tearDown(self):
+        self.window.close()
+        self.window.deleteLater()
+        self.qt_app.processEvents()
+
+    def test_is_native_pyside6_main_window(self):
+        self.assertIsInstance(self.window, QMainWindow)
+        self.assertEqual(self.window.windowTitle(), "YouTube Channel Analyzer")
+
+    def test_cancel_button_exists_and_is_disabled_until_scan(self):
+        self.assertEqual(self.window.cancel_button.text(), "■  Cancel scan")
+        self.assertFalse(self.window.cancel_button.isEnabled())
+        self.assertTrue(self.window.start_button.isEnabled())
+
+    def test_required_controls_and_outputs_exist(self):
+        self.assertTrue(self.window.file_button.isEnabled())
+        self.assertTrue(self.window.output_button.isEnabled())
+        self.assertIsNotNone(self.window.progress_bar)
+        self.assertIsNotNone(self.window.log_view)
+        self.assertIsNotNone(self.window.browser_combo)
+        self.assertIsNotNone(self.window.diagnostics_button)
+        self.assertIn("channel_summaries.md", self.window.summary_path_label.text())
+        self.assertIn("all_videos.md", self.window.videos_path_label.text())
+
+    def test_log_severity_stays_color_coded(self):
+        self.window._log("error", "TEST_ERROR", "red error")
+        self.window._log("warning", "TEST_WARNING", "yellow warning")
+        self.window._log("info", "TEST_INFO", "blue info")
+        self.window._log("success", "TEST_SUCCESS", "green success")
+        log = self.window.log_view.toHtml()
+        self.assertIn("#ff6565", log)
+        self.assertIn("#f5c451", log)
+        self.assertIn("#58a6ff", log)
+        self.assertIn("#3dcc84", log)
+
+
+if __name__ == "__main__":
+    unittest.main()

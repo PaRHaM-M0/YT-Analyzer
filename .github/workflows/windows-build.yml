@@ -1,0 +1,79 @@
+name: Windows Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+        env:
+          QT_QPA_PLATFORM: offscreen
+
+  build:
+    name: Build app and split ZIPs
+    runs-on: windows-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+      - name: Build Windows PyInstaller onedir application
+        run: >
+          pyinstaller --noconfirm --windowed --onedir
+          --name YouTubeChannelAnalyzer
+          --collect-all PySide6
+          --collect-all yt_dlp
+          src/yt_analyzer.py
+      - name: Stage code ZIP
+        shell: pwsh
+        run: |
+          $root = "staging-code/YouTubeChannelAnalyzer"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          Copy-Item README.md, run.bat, setup_dependencies.bat $root/
+          Copy-Item -Recurse src, tests, .github $root/
+          Compress-Archive -Path $root -DestinationPath YouTubeChannelAnalyzer-code.zip
+      - name: Stage dependency ZIP
+        shell: pwsh
+        run: |
+          $root = "staging-deps/YouTubeChannelAnalyzer"
+          New-Item -ItemType Directory -Force -Path "$root/wheelhouse" | Out-Null
+          Copy-Item requirements.txt, setup_dependencies.bat $root/
+          python -m pip download --only-binary=:all: -r requirements.txt -d "$root/wheelhouse"
+          Compress-Archive -Path $root -DestinationPath YouTubeChannelAnalyzer-dependencies.zip
+      - name: Upload code ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTubeChannelAnalyzer-code
+          path: YouTubeChannelAnalyzer-code.zip
+          if-no-files-found: error
+      - name: Upload dependencies ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTubeChannelAnalyzer-dependencies
+          path: YouTubeChannelAnalyzer-dependencies.zip
+          if-no-files-found: error
+      - name: Upload PyInstaller onedir build
+        uses: actions/upload-artifact@v4
+        with:
+          name: YouTubeChannelAnalyzer-windows-onedir
+          path: dist/YouTubeChannelAnalyzer/
+          if-no-files-found: error

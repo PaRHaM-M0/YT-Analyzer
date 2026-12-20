@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build artifacts
+build/
+dist/
+artifacts/
+*.zip
+*.spec
+
+# Generated reports (program output)
+reports/
+channel_summaries.md
+all_videos.md
+
+# Private input files — never commit the personal channel list
+youtube_channels_with_links.md
+channels.md
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

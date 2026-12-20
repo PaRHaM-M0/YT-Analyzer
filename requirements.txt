@@ -1,0 +1,4 @@
+# Qt for Python's Essentials package contains QtCore/QtGui/QtWidgets; the
+# full PySide6 Addons collection is not needed by this application.
+PySide6-Essentials>=6.7
+yt-dlp>=2024.08.06
