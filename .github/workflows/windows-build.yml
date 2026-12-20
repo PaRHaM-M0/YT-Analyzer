@@ -1,0 +1,42 @@
+name: Build Windows app
+on:
+  workflow_dispatch:
+  push:
+    branches: ['arena/**']
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+      - run: python -m PyInstaller --noconfirm --clean --windowed --name YouTubeChannelAnalyzer --onedir --collect-all yt_dlp --collect-all PySide6 src/yt_analyzer.py
+      - name: Smoke-test the packaged executable
+        shell: pwsh
+        run: ./dist/YouTubeChannelAnalyzer/YouTubeChannelAnalyzer.exe --self-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YouTubeChannelAnalyzer-Windows
+          path: dist/YouTubeChannelAnalyzer/
+          if-no-files-found: error
+      - name: Build a separate dependency wheelhouse
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dependency-package/dependencies/wheelhouse | Out-Null
+          python -m pip download --only-binary=:all: --dest dependency-package/dependencies/wheelhouse -r requirements.txt
+          Copy-Item requirements.txt dependency-package/requirements.txt
+          Copy-Item setup_dependencies.bat dependency-package/setup_dependencies.bat
+          Compress-Archive -Path dependency-package/* -DestinationPath dist/YouTubeAnalyzer-Dependencies-Windows.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YouTubeAnalyzer-Dependencies-Windows
+          path: dist/YouTubeAnalyzer-Dependencies-Windows.zip
+          if-no-files-found: error
