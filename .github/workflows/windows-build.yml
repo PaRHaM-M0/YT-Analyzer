@@ -2,6 +2,7 @@ name: Build Windows app
 on:
   workflow_dispatch:
   push:
+    branches: ['arena/**']
     tags: ['v*']
 permissions:
   contents: read
