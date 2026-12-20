@@ -40,7 +40,9 @@ The detected unique channel count is shown before a scan starts. The provided pr
 - Weighted average duration and publishing interval use the recency weights; weekday frequencies are also weighted.
 - Missing dates or durations are shown as `Unknown`. Sparse data is identified as insufficient or low-confidence instead of being overstated.
 - Login/bot checks, rate limits, network problems, cookie problems, and unavailable channels receive stable error codes and actionable messages. The app does not make repeated per-video detail requests when YouTube blocks a scan.
-- Progress, elapsed time, channel counts and video totals are shown live. The log uses blue for information, yellow for warnings, red for errors and green for successful completion. The **Cancel** button (or Esc) stops work cooperatively and still writes partial reports.
+- The desktop uses a compact two-column layout with a large, scrollable activity log. **Copy log** copies the complete log (including entries beyond the visible area); **Clear** resets it.
+- Progress, elapsed time, channel counts and video totals are shown live. Logs use blue for information, yellow for warnings, red for errors and green for success, with timestamps, severity, error code and session ID. Each channel records its URL, status, retrieved count, date/duration coverage and elapsed time.
+- Enable **Detailed video-level log** to include every returned video's ID, date, duration and title. This is flat metadata already returned by the channel scan, not an extra request. The **Cancel** button (or Esc) stops work cooperatively and still writes partial reports.
 - Optional browser cookies are available for Chrome, Edge, Firefox, Brave, Opera and Vivaldi. Close the selected browser before scanning so its cookie database can be read.
 - Supported Node.js, Deno, Bun and QuickJS runtimes are checked against yt-dlp's own version support, then detected runtimes are explicitly configured for scans. If none is available, the app warns that some YouTube extraction may be limited.
 
@@ -59,7 +61,7 @@ Or, with Python and dependencies already installed:
 python src\yt_analyzer.py
 ```
 
-`requirements.txt` lists PySide6 and yt-dlp. The setup script checks both imports independently and does not reinstall dependencies that are already present.
+`requirements.txt` lists `PySide6-Essentials` (the official Qt for Python package containing the Qt Widgets modules used by this app) and yt-dlp. The setup script checks both imports independently and does not reinstall dependencies that are already present.
 
 ## Tests
 

@@ -55,10 +55,19 @@ class TestPySide6Application(unittest.TestCase):
         self.window._log("info", "TEST_INFO", "blue info")
         self.window._log("success", "TEST_SUCCESS", "green success")
         log = self.window.log_view.toHtml()
-        self.assertIn("#ff6565", log)
-        self.assertIn("#f5c451", log)
-        self.assertIn("#58a6ff", log)
-        self.assertIn("#3dcc84", log)
+        self.assertIn("#c62828", log)
+        self.assertIn("#9a6700", log)
+        self.assertIn("#007aff", log)
+        self.assertIn("#248a3d", log)
+
+    def test_copy_log_copies_complete_structured_entries(self):
+        self.window._log("error", "TEST_ERROR", "diagnostic detail")
+        self.window._copy_log()
+        copied = QApplication.clipboard().text()
+        self.assertIn("ERROR", copied)
+        self.assertIn("TEST_ERROR", copied)
+        self.assertIn("diagnostic detail", copied)
+        self.assertIn("session=", copied)
 
 
 if __name__ == "__main__":

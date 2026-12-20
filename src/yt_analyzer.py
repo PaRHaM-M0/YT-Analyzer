@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import platform
 import queue
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -15,23 +17,22 @@ from pathlib import Path
 APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 sys.path.insert(0, str(APP_DIR))
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, qVersion
 from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
-    QFrame,
-    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QProgressBar,
     QPushButton,
-    QSizePolicy,
+    QSplitter,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -40,17 +41,17 @@ from PySide6.QtWidgets import (
 import analyzer_core as core
 import yt_diagnostics
 
-BG = "#151923"
-PANEL = "#1d2430"
-INPUT = "#111722"
-BORDER = "#303b4c"
-TEXT = "#edf2f7"
-DIM = "#9aa8b8"
-BLUE = "#58a6ff"
-GREEN = "#3dcc84"
-YELLOW = "#f5c451"
-RED = "#ff6565"
-GRAY = "#8b98a9"
+BG = "#f5f5f7"
+PANEL = "#ffffff"
+INPUT = "#f8f8fa"
+BORDER = "#d9d9df"
+TEXT = "#1d1d1f"
+DIM = "#6e6e73"
+BLUE = "#007aff"
+GREEN = "#248a3d"
+YELLOW = "#9a6700"
+RED = "#c62828"
+GRAY = "#6e6e73"
 LOG_COLORS = {
     core.LEVEL_ERROR: RED,
     core.LEVEL_WARNING: YELLOW,
@@ -76,8 +77,8 @@ class AnalyzerApp(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("YouTube Channel Analyzer")
-        self.resize(1020, 820)
-        self.setMinimumSize(860, 680)
+        self.resize(1180, 840)
+        self.setMinimumSize(960, 700)
         self.entries: list[core.ChannelEntry] = []
         self.parse_stats: core.ParseStats | None = None
         self.source_name = ""
@@ -86,7 +87,10 @@ class AnalyzerApp(QMainWindow):
         self.scanning = False
         self.scan_started_at: float | None = None
         self.events: queue.Queue = queue.Queue()
+        self.log_entries: list[str] = []
+        self.session_id = ""
         self.total_videos_found = 0
+        self.channels_completed = 0
         self.error_count = 0
         self.close_when_done = False
         self._build_ui()
@@ -99,146 +103,241 @@ class AnalyzerApp(QMainWindow):
         self.clock_timer.start(1000)
         self.escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self.escape_shortcut.activated.connect(self._request_cancel)
+        ytdlp_version = core.yt_dlp.version.__version__ if core.YTDLP_AVAILABLE else "not installed"
+        self._log(
+            core.LEVEL_INFO,
+            "APP_READY",
+            f"Application ready | Python={platform.python_version()} | Qt={qVersion()} | "
+            f"yt-dlp={ytdlp_version} | OS={platform.platform()}",
+        )
 
     def _build_ui(self) -> None:
         self.setStyleSheet(f"""
             QMainWindow, QWidget {{ background: {BG}; color: {TEXT}; font-family: 'Segoe UI'; font-size: 10pt; }}
-            QGroupBox {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 9px; margin-top: 13px; padding: 13px 12px 10px; font-weight: 600; }}
-            QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 6px; color: {TEXT}; }}
-            QLineEdit, QComboBox {{ background: {INPUT}; border: 1px solid {BORDER}; border-radius: 6px; padding: 8px; color: {TEXT}; selection-background-color: {BLUE}; }}
-            QComboBox::drop-down {{ border: 0; width: 25px; }}
-            QPushButton {{ background: #293446; border: 1px solid {BORDER}; border-radius: 7px; padding: 8px 13px; color: {TEXT}; font-weight: 600; }}
-            QPushButton:hover {{ background: #35445a; }} QPushButton:disabled {{ color: #657184; background: #202835; }}
-            QProgressBar {{ border: 1px solid {BORDER}; border-radius: 6px; background: {INPUT}; height: 16px; text-align: center; color: {TEXT}; }}
+            QLabel {{ background: transparent; }}
+            QGroupBox#Card {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 13px; margin-top: 12px; padding: 15px 13px 12px; font-weight: 600; }}
+            QGroupBox#Card::title {{ subcontrol-origin: margin; left: 13px; padding: 0 7px; color: {TEXT}; }}
+            QLineEdit, QComboBox {{ background: {INPUT}; border: 1px solid {BORDER}; border-radius: 8px; padding: 9px 10px; color: {TEXT}; selection-background-color: {BLUE}; }}
+            QLineEdit[readOnly="true"] {{ color: {TEXT}; }}
+            QComboBox::drop-down {{ border: 0; width: 27px; }}
+            QComboBox QAbstractItemView {{ background: {PANEL}; color: {TEXT}; selection-background-color: {BLUE}; border: 1px solid {BORDER}; }}
+            QPushButton {{ background: #f2f2f7; border: 1px solid {BORDER}; border-radius: 8px; padding: 8px 12px; color: {TEXT}; font-weight: 600; }}
+            QPushButton:hover {{ background: #e8e8ed; }}
+            QPushButton:disabled {{ color: #8e8e93; background: #ececf0; border-color: #d9d9df; }}
+            QPushButton#PrimaryButton {{ background: {BLUE}; border: 1px solid {BLUE}; color: white; padding: 10px 16px; font-size: 10.5pt; }}
+            QPushButton#PrimaryButton:hover {{ background: #3293ff; }}
+            QPushButton#CancelButton {{ background: transparent; color: {RED}; border: 1px solid #a84d55; padding: 10px 14px; }}
+            QPushButton#CancelButton:hover {{ background: #fff1f0; }}
+            QPushButton#ToolButton {{ background: #f2f2f7; padding: 7px 10px; }}
+            QProgressBar {{ border: 0; border-radius: 5px; background: {INPUT}; height: 10px; text-align: center; color: {TEXT}; font-size: 8pt; }}
             QProgressBar::chunk {{ background: {BLUE}; border-radius: 5px; }}
-            QPlainTextEdit {{ background: #0e131c; border: 1px solid {BORDER}; border-radius: 7px; padding: 7px; color: {TEXT}; selection-background-color: {BLUE}; font-family: Consolas, monospace; font-size: 9pt; }}
+            QTextEdit {{ background: #fbfbfd; border: 1px solid {BORDER}; border-radius: 9px; padding: 11px; color: {TEXT}; selection-background-color: {BLUE}; font-family: Consolas, 'Cascadia Mono', monospace; font-size: 9.5pt; }}
             QCheckBox {{ spacing: 8px; }} QCheckBox::indicator {{ width: 16px; height: 16px; }}
+            QSplitter::handle {{ background: transparent; width: 12px; }}
+            QScrollBar:vertical {{ background: transparent; width: 9px; margin: 3px; }}
+            QScrollBar::handle:vertical {{ background: #c7c7cc; border-radius: 4px; min-height: 24px; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
         """)
         central = QWidget(self)
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(22, 18, 22, 18)
-        root.setSpacing(12)
+        root.setContentsMargins(24, 20, 24, 18)
+        root.setSpacing(13)
 
+        header = QHBoxLayout()
+        heading = QVBoxLayout()
         title = QLabel("YouTube Channel Analyzer")
-        title.setStyleSheet("font-size: 21pt; font-weight: 700; color: #f7f9fc;")
-        root.addWidget(title)
+        title.setStyleSheet("font-size: 23pt; font-weight: 700; color: #1d1d1f;")
+        heading.addWidget(title)
         subtitle = QLabel(
-            f"Scans up to {core.MAX_VIDEOS_PER_CHANNEL} newest public videos per channel. "
-            "Metadata only — no video downloads and no paid API."
+            f"Public video metadata · up to {core.MAX_VIDEOS_PER_CHANNEL} newest videos per channel · no downloads or paid API"
         )
-        subtitle.setStyleSheet(f"color: {DIM}; font-size: 10pt;")
+        subtitle.setStyleSheet(f"color: {DIM}; font-size: 9.5pt;")
         subtitle.setWordWrap(True)
-        root.addWidget(subtitle)
+        heading.addWidget(subtitle)
+        header.addLayout(heading, 1)
+        self.app_badge = QLabel("READY")
+        self.app_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.app_badge.setStyleSheet(
+            f"color: {GREEN}; background: #eaf7ee; border: 1px solid #c8e6d0; "
+            "border-radius: 11px; padding: 6px 12px; font-size: 8pt; font-weight: 700;"
+        )
+        header.addWidget(self.app_badge, 0, Qt.AlignmentFlag.AlignTop)
+        root.addLayout(header)
 
-        input_group = QGroupBox("Input files")
-        grid = QGridLayout(input_group)
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(9)
-        self.file_label = QLabel("No Markdown file selected")
-        self.file_label.setWordWrap(True)
-        self.file_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.file_button = QPushButton("Choose channel list…")
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        left_panel = QWidget()
+        left_panel.setMinimumWidth(340)
+        left = QVBoxLayout(left_panel)
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(10)
+
+        input_card = QGroupBox("Channel list")
+        input_card.setObjectName("Card")
+        input_layout = QVBoxLayout(input_card)
+        input_layout.setSpacing(7)
+        file_caption = QLabel("MARKDOWN INPUT")
+        file_caption.setStyleSheet(f"color: {DIM}; font-size: 8pt; font-weight: 700; letter-spacing: 1px;")
+        input_layout.addWidget(file_caption)
+        file_row = QHBoxLayout()
+        self.file_label = QLineEdit("No Markdown file selected")
+        self.file_label.setReadOnly(True)
+        self.file_label.setToolTip("Select the private Markdown file containing your channel list.")
+        self.file_button = QPushButton("Browse…")
+        self.file_button.setObjectName("ToolButton")
         self.file_button.clicked.connect(self._browse_file)
-        self.output_label = QLabel(str(_default_output_dir()))
-        self.output_label.setWordWrap(True)
-        self.output_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.output_button = QPushButton("Choose output folder…")
-        self.output_button.clicked.connect(self._browse_output)
-        grid.addWidget(QLabel("Markdown channel list:"), 0, 0)
-        grid.addWidget(self.file_label, 0, 1)
-        grid.addWidget(self.file_button, 0, 2)
-        grid.addWidget(QLabel("Reports folder:"), 1, 0)
-        grid.addWidget(self.output_label, 1, 1)
-        grid.addWidget(self.output_button, 1, 2)
-        self.detected_label = QLabel("Select a channel list to detect its channels.")
-        self.detected_label.setStyleSheet(f"color: {BLUE}; font-weight: 600;")
-        grid.addWidget(self.detected_label, 2, 0, 1, 3)
-        grid.setColumnStretch(1, 1)
-        root.addWidget(input_group)
+        file_row.addWidget(self.file_label, 1)
+        file_row.addWidget(self.file_button)
+        input_layout.addLayout(file_row)
 
-        options = QGroupBox("Options")
-        options_row = QHBoxLayout(options)
-        options_row.addWidget(QLabel("Browser cookies (optional):"))
+        output_caption = QLabel("REPORTS LOCATION")
+        output_caption.setStyleSheet(f"color: {DIM}; font-size: 8pt; font-weight: 700; letter-spacing: 1px;")
+        input_layout.addWidget(output_caption)
+        output_row = QHBoxLayout()
+        self.output_label = QLineEdit(str(_default_output_dir()))
+        self.output_label.setReadOnly(True)
+        self.output_button = QPushButton("Choose…")
+        self.output_button.setObjectName("ToolButton")
+        self.output_button.clicked.connect(self._browse_output)
+        output_row.addWidget(self.output_label, 1)
+        output_row.addWidget(self.output_button)
+        input_layout.addLayout(output_row)
+        self.detected_label = QLabel("Select a list to detect channels.")
+        self.detected_label.setWordWrap(True)
+        self.detected_label.setStyleSheet(
+            f"color: {BLUE}; background: #eaf3ff; border-radius: 7px; padding: 7px 9px; font-weight: 600;"
+        )
+        input_layout.addWidget(self.detected_label)
+        left.addWidget(input_card)
+
+        options_card = QGroupBox("Preferences")
+        options_card.setObjectName("Card")
+        options_layout = QVBoxLayout(options_card)
+        options_layout.setSpacing(8)
+        browser_title = QLabel("BROWSER SESSION  ·  OPTIONAL")
+        browser_title.setStyleSheet(f"color: {DIM}; font-size: 8pt; font-weight: 700; letter-spacing: 1px;")
+        options_layout.addWidget(browser_title)
         self.browser_combo = QComboBox()
         for label, name in BROWSER_OPTIONS:
             self.browser_combo.addItem(label, name)
-        self.browser_combo.setMinimumWidth(190)
-        options_row.addWidget(self.browser_combo)
+        options_layout.addWidget(self.browser_combo)
         cookie_note = QLabel("Close the selected browser before scanning.")
-        cookie_note.setStyleSheet(f"color: {DIM};")
-        options_row.addWidget(cookie_note, 1)
-        self.verbose_check = QCheckBox("Verbose technical log")
-        options_row.addWidget(self.verbose_check)
-        self.diagnostics_button = QPushButton("Run diagnostics")
+        cookie_note.setStyleSheet(f"color: {DIM}; font-size: 8.5pt;")
+        options_layout.addWidget(cookie_note)
+        option_tools = QHBoxLayout()
+        self.verbose_check = QCheckBox("Detailed video-level log")
+        self.verbose_check.setToolTip("Adds one metadata line per retrieved video. Use this when diagnosing a channel.")
+        option_tools.addWidget(self.verbose_check, 1)
+        self.diagnostics_button = QPushButton("Diagnostics")
+        self.diagnostics_button.setObjectName("ToolButton")
         self.diagnostics_button.clicked.connect(self._run_diagnostics)
-        options_row.addWidget(self.diagnostics_button)
-        root.addWidget(options)
+        option_tools.addWidget(self.diagnostics_button)
+        options_layout.addLayout(option_tools)
+        left.addWidget(options_card)
 
         actions = QHBoxLayout()
-        self.start_button = QPushButton("▶  Start scan")
-        self.start_button.setStyleSheet(f"background: #18764b; border-color: #27945f; padding: 10px 20px; font-size: 11pt;")
+        actions.setSpacing(8)
+        self.start_button = QPushButton("Start scan")
+        self.start_button.setObjectName("PrimaryButton")
         self.start_button.clicked.connect(self._start_scan)
-        self.cancel_button = QPushButton("■  Cancel scan")
-        self.cancel_button.setStyleSheet(f"background: #8e3038; border-color: #b1454d; padding: 10px 20px; font-size: 11pt;")
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setObjectName("CancelButton")
         self.cancel_button.clicked.connect(self._request_cancel)
-        actions.addWidget(self.start_button)
+        actions.addWidget(self.start_button, 1)
         actions.addWidget(self.cancel_button)
-        self.action_hint = QLabel("Esc also cancels a running scan.")
-        self.action_hint.setStyleSheet(f"color: {DIM};")
-        actions.addWidget(self.action_hint, 1)
-        root.addLayout(actions)
+        left.addLayout(actions)
 
-        progress_group = QGroupBox("Live progress")
-        progress_layout = QVBoxLayout(progress_group)
+        progress_card = QGroupBox("Progress")
+        progress_card.setObjectName("Card")
+        progress_layout = QVBoxLayout(progress_card)
+        progress_layout.setSpacing(8)
+        self.status_label = QLabel("Ready to scan.")
+        self.status_label.setWordWrap(True)
+        self.status_label.setStyleSheet(f"color: {BLUE}; font-weight: 700; font-size: 10.5pt;")
+        progress_layout.addWidget(self.status_label)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         progress_layout.addWidget(self.progress_bar)
-        self.status_label = QLabel("Ready.")
-        self.status_label.setStyleSheet(f"color: {BLUE}; font-weight: 700; font-size: 11pt;")
-        progress_layout.addWidget(self.status_label)
         self.stats_label = QLabel("Channels: 0/0   ·   Videos: 0   ·   Errors: 0   ·   Elapsed: 00:00")
-        self.stats_label.setStyleSheet(f"color: {DIM};")
+        self.stats_label.setStyleSheet(f"color: {DIM}; font-size: 8.5pt;")
+        self.stats_label.setWordWrap(True)
         progress_layout.addWidget(self.stats_label)
-        root.addWidget(progress_group)
+        left.addWidget(progress_card)
 
-        log_group = QGroupBox("Activity log")
-        log_layout = QVBoxLayout(log_group)
+        reports_card = QGroupBox("Reports")
+        reports_card.setObjectName("Card")
+        reports_layout = QVBoxLayout(reports_card)
+        reports_layout.setSpacing(7)
+        self.summary_path_label = QLabel("channel_summaries.md · Not generated yet")
+        self.summary_path_label.setWordWrap(True)
+        self.summary_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.videos_path_label = QLabel("all_videos.md · Not generated yet")
+        self.videos_path_label.setWordWrap(True)
+        self.videos_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        reports_layout.addWidget(self.summary_path_label)
+        reports_layout.addWidget(self.videos_path_label)
+        self.open_folder_button = QPushButton("Open reports folder")
+        self.open_folder_button.setObjectName("ToolButton")
+        self.open_folder_button.clicked.connect(self._open_output_folder)
+        reports_layout.addWidget(self.open_folder_button)
+        left.addWidget(reports_card)
+        left.addStretch(1)
+
+        log_card = QGroupBox("Activity log")
+        log_card.setObjectName("Card")
+        log_layout = QVBoxLayout(log_card)
+        log_layout.setSpacing(9)
+        log_header = QHBoxLayout()
+        log_intro = QVBoxLayout()
+        log_title = QLabel("Scan activity")
+        log_title.setStyleSheet("font-size: 14pt; font-weight: 700;")
+        log_intro.addWidget(log_title)
+        log_caption = QLabel("Timestamped events, per-channel results and diagnostic details")
+        log_caption.setStyleSheet(f"color: {DIM}; font-size: 9pt;")
+        log_intro.addWidget(log_caption)
+        log_header.addLayout(log_intro, 1)
+        self.log_count_label = QLabel("0 entries")
+        self.log_count_label.setStyleSheet(f"color: {DIM}; font-size: 9pt;")
+        log_header.addWidget(self.log_count_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.copy_log_button = QPushButton("Copy log")
+        self.copy_log_button.setObjectName("ToolButton")
+        self.copy_log_button.setToolTip("Copy the complete log, including entries not currently visible, to the clipboard.")
+        self.copy_log_button.clicked.connect(self._copy_log)
+        log_header.addWidget(self.copy_log_button)
+        self.clear_log_button = QPushButton("Clear")
+        self.clear_log_button.setObjectName("ToolButton")
+        self.clear_log_button.clicked.connect(self._clear_log)
+        log_header.addWidget(self.clear_log_button)
+        log_layout.addLayout(log_header)
         self.log_view = QTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.document().setMaximumBlockCount(5000)
+        self.log_view.setPlaceholderText("Scan and diagnostic events will appear here.")
+        self.log_view.document().setMaximumBlockCount(20000)
         log_layout.addWidget(self.log_view, 1)
-        clear_row = QHBoxLayout()
-        clear_row.addStretch(1)
-        clear_button = QPushButton("Clear log")
-        clear_button.clicked.connect(self.log_view.clear)
-        clear_row.addWidget(clear_button)
-        log_layout.addLayout(clear_row)
-        root.addWidget(log_group, 1)
+        log_footer = QLabel("Tip: enable “Detailed video-level log” before scanning to capture each returned video’s ID, date, duration and title.")
+        log_footer.setWordWrap(True)
+        log_footer.setStyleSheet(f"color: {DIM}; font-size: 8.5pt;")
+        log_layout.addWidget(log_footer)
 
-        reports = QGroupBox("Generated reports")
-        report_layout = QGridLayout(reports)
-        report_layout.addWidget(QLabel("channel_summaries.md"), 0, 0)
-        self.summary_path_label = QLabel("channel_summaries.md — Not generated yet")
-        self.summary_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.summary_path_label.setWordWrap(True)
-        report_layout.addWidget(self.summary_path_label, 0, 1)
-        report_layout.addWidget(QLabel("all_videos.md"), 1, 0)
-        self.videos_path_label = QLabel("all_videos.md — Not generated yet")
-        self.videos_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.videos_path_label.setWordWrap(True)
-        report_layout.addWidget(self.videos_path_label, 1, 1)
-        self.open_folder_button = QPushButton("Open reports folder")
-        self.open_folder_button.clicked.connect(self._open_output_folder)
-        report_layout.addWidget(self.open_folder_button, 0, 2, 2, 1)
-        report_layout.setColumnStretch(1, 1)
-        root.addWidget(reports)
+        splitter.addWidget(left_panel)
+        splitter.addWidget(log_card)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([390, 900])
+        root.addWidget(splitter, 1)
+        self.statusBar().setStyleSheet(f"QStatusBar {{ color: {DIM}; background: {BG}; border: 0; }}")
 
     def _set_idle_state(self) -> None:
         self.scanning = False
         self.start_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
+        self.app_badge.setText("READY")
+        self.app_badge.setStyleSheet(
+            f"color: {GREEN}; background: #eaf7ee; border: 1px solid #c8e6d0; "
+            "border-radius: 11px; padding: 6px 12px; font-size: 8pt; font-weight: 700;"
+        )
         for widget in (self.file_button, self.output_button, self.browser_combo,
                        self.verbose_check, self.diagnostics_button):
             widget.setEnabled(True)
@@ -247,29 +346,65 @@ class AnalyzerApp(QMainWindow):
         self.scanning = True
         self.start_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
+        self.app_badge.setText("SCANNING")
+        self.app_badge.setStyleSheet(
+            f"color: {BLUE}; background: #eaf3ff; border: 1px solid #c6defc; "
+            "border-radius: 11px; padding: 6px 12px; font-size: 8pt; font-weight: 700;"
+        )
         for widget in (self.file_button, self.output_button, self.browser_combo,
                        self.verbose_check, self.diagnostics_button):
             widget.setEnabled(False)
 
     def _set_status(self, text: str, color: str) -> None:
         self.status_label.setText(text)
-        self.status_label.setStyleSheet(f"color: {color}; font-weight: 700; font-size: 11pt;")
+        self.status_label.setStyleSheet(f"color: {color}; font-weight: 700; font-size: 10.5pt;")
 
     def _log(self, level: str, code: str, message: str) -> None:
-        stamp = datetime.now().strftime("%H:%M:%S")
-        prefix = f"[{stamp}]" + (f" [{code}]" if code else "")
-        color = LOG_COLORS.get(level, BLUE)
-        # Use HTML escaping to keep log text safe and retain semantic colors.
         from html import escape
+
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        level_name = {
+            core.LEVEL_INFO: "INFO",
+            core.LEVEL_SUCCESS: "SUCCESS",
+            core.LEVEL_WARNING: "WARNING",
+            core.LEVEL_ERROR: "ERROR",
+            core.LEVEL_DEBUG: "DEBUG",
+        }.get(level, "INFO")
+        clean_message = " ".join(str(message).replace("\r", " ").split())
+        code_text = code or "-"
+        plain_line = f"{stamp} | {level_name:<7} | session={self.session_id or '-'} | {code_text} | {clean_message}"
+        self.log_entries.append(plain_line)
+        color = LOG_COLORS.get(level, BLUE)
         cursor = self.log_view.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.insertHtml(
-            f'<span style="color:{color}">{escape(prefix)} {escape(str(message))}</span><br>'
+            f'<span style="color:{DIM}">{escape(stamp)}</span>  '
+            f'<span style="color:{color}; font-weight:700">{level_name}</span>  '
+            f'<span style="color:{DIM}">[{escape(code_text)}]</span>  '
+            f'<span style="color:{TEXT}">{escape(clean_message)}</span><br>'
         )
         self.log_view.setTextCursor(cursor)
         self.log_view.ensureCursorVisible()
+        self.log_count_label.setText(
+            f"{len(self.log_entries):,} entr{'y' if len(self.log_entries) == 1 else 'ies'}"
+        )
         if level == core.LEVEL_ERROR:
             self.error_count += 1
+
+    def _copy_log(self) -> None:
+        if not self.log_entries:
+            self.statusBar().showMessage("There are no log entries to copy.", 3500)
+            return
+        QApplication.clipboard().setText("\n".join(self.log_entries))
+        self.statusBar().showMessage(
+            f"Copied {len(self.log_entries):,} log entries to the clipboard.", 4500
+        )
+
+    def _clear_log(self) -> None:
+        self.log_entries.clear()
+        self.log_view.clear()
+        self.log_count_label.setText("0 entries")
+        self.statusBar().showMessage("Log cleared.", 2500)
 
     def _browse_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -285,7 +420,7 @@ class AnalyzerApp(QMainWindow):
         if path:
             self.output_label.setText(path)
 
-    def _load_channels_file(self, path: str) -> bool:
+    def _load_channels_file(self, path: str, *, log_success: bool = True) -> bool:
         try:
             entries, stats = core.parse_channels_file(path)
         except OSError as exc:
@@ -308,22 +443,34 @@ class AnalyzerApp(QMainWindow):
         if stats.non_channel_urls_skipped:
             message += f" · {stats.non_channel_urls_skipped} non-channel link(s) skipped"
         self.detected_label.setText(message)
-        self._log(core.LEVEL_SUCCESS, "", f"Loaded {len(entries)} channel(s) from {self.source_name}.")
+        if log_success:
+            self._log(
+                core.LEVEL_SUCCESS,
+                "INPUT_PARSED",
+                f"Loaded {len(entries)} unique channels from {self.source_name} | "
+                f"duplicates_skipped={stats.duplicates_skipped} | "
+                f"non_channel_links_skipped={stats.non_channel_urls_skipped} | "
+                f"unrecognized_nonempty_lines={stats.unrecognized_lines}",
+            )
         return True
 
     def _run_diagnostics(self) -> None:
         self.diagnostics_button.setEnabled(False)
         self._log(core.LEVEL_INFO, "", "Running environment diagnostics…")
         def work() -> None:
-            for check in yt_diagnostics.run_diagnostics(check_network=True):
-                level = {
-                    yt_diagnostics.STATUS_OK: core.LEVEL_SUCCESS,
-                    yt_diagnostics.STATUS_MISSING: core.LEVEL_ERROR,
-                    yt_diagnostics.STATUS_WARNING: core.LEVEL_WARNING,
-                    yt_diagnostics.STATUS_ERROR: core.LEVEL_ERROR,
-                }.get(check.status, core.LEVEL_INFO)
-                self.events.put(("log", (level, "DIAGNOSTICS", f"{check.name}: {check.detail}")))
-            self.events.put(("diagnostics_done", None))
+            try:
+                for check in yt_diagnostics.run_diagnostics(check_network=True):
+                    level = {
+                        yt_diagnostics.STATUS_OK: core.LEVEL_SUCCESS,
+                        yt_diagnostics.STATUS_MISSING: core.LEVEL_ERROR,
+                        yt_diagnostics.STATUS_WARNING: core.LEVEL_WARNING,
+                        yt_diagnostics.STATUS_ERROR: core.LEVEL_ERROR,
+                    }.get(check.status, core.LEVEL_INFO)
+                    self.events.put(("log", (level, "DIAGNOSTICS", f"{check.name}: {check.detail}")))
+            except Exception as exc:
+                self.events.put(("log", (core.LEVEL_ERROR, "DIAGNOSTICS_FAILED", str(exc))))
+            finally:
+                self.events.put(("diagnostics_done", None))
         threading.Thread(target=work, daemon=True, name="diagnostics").start()
 
     def _start_scan(self) -> None:
@@ -337,7 +484,7 @@ class AnalyzerApp(QMainWindow):
         if not output_dir:
             QMessageBox.warning(self, "No output folder", "Please select a reports folder.")
             return
-        if not self._load_channels_file(file_path):
+        if not self._load_channels_file(file_path, log_success=False):
             return
         out_path = Path(output_dir)
         try:
@@ -352,15 +499,48 @@ class AnalyzerApp(QMainWindow):
         cookies = (browser_name, None, None, None) if browser_name else None
         verbose = self.verbose_check.isChecked()
         self.cancel_event = threading.Event()
+        self.session_id = uuid.uuid4().hex[:10].upper()
         self.total_videos_found = 0
+        self.channels_completed = 0
         self.error_count = 0
         self.scan_started_at = time.monotonic()
         self.progress_bar.setValue(0)
-        self.summary_path_label.setText("Not generated yet")
-        self.videos_path_label.setText("Not generated yet")
+        self.summary_path_label.setText("channel_summaries.md · Not generated yet")
+        self.videos_path_label.setText("all_videos.md · Not generated yet")
         self._set_scanning_state()
         self._set_status(f"Starting scan of {len(self.entries)} channel(s)…", BLUE)
-        self._log(core.LEVEL_INFO, "", f"Scan started: {len(self.entries)} channel(s); output: {output_dir}" + (f"; cookies: {browser_name}" if browser_name else ""))
+        ytdlp_version = core.yt_dlp.version.__version__
+        runtime_names = ", ".join(core.detect_js_runtimes()) or "none detected"
+        self._log(
+            core.LEVEL_INFO,
+            "SESSION_START",
+            f"run_id={self.session_id} | channels={len(self.entries)} | "
+            f"input={self.source_name} | output={output_dir}",
+        )
+        if self.parse_stats is not None:
+            self._log(
+                core.LEVEL_INFO,
+                "INPUT_SUMMARY",
+                f"lines={self.parse_stats.total_lines} | "
+                f"channels={self.parse_stats.channels_found} | "
+                f"duplicates_skipped={self.parse_stats.duplicates_skipped} | "
+                f"non_channel_links_skipped={self.parse_stats.non_channel_urls_skipped} | "
+                f"unrecognized_nonempty_lines={self.parse_stats.unrecognized_lines}",
+            )
+        self._log(
+            core.LEVEL_INFO,
+            "ENVIRONMENT",
+            f"OS={platform.platform()} | Python={platform.python_version()} | "
+            f"Qt={qVersion()} | yt-dlp={ytdlp_version} | JS_runtimes={runtime_names}",
+        )
+        self._log(
+            core.LEVEL_INFO,
+            "SCAN_OPTIONS",
+            f"max_videos_per_channel={core.MAX_VIDEOS_PER_CHANNEL} | "
+            f"flat_metadata_only=True | video_downloads=False | "
+            f"per_video_detail_requests=False | cookies_browser={browser_name or 'none'} | "
+            f"detailed_video_log={verbose}",
+        )
         self.worker = threading.Thread(
             target=self._scan_worker,
             args=(list(self.entries), str(out_path), cookies, verbose, self.source_name),
@@ -407,6 +587,7 @@ class AnalyzerApp(QMainWindow):
                 self._log(*payload)
             elif kind == "progress":
                 done, total, name, videos = payload
+                self.channels_completed = done
                 self.total_videos_found = videos
                 self.progress_bar.setValue(round(done * 100 / total) if total else 0)
                 self._set_status(f"Scanning channel {done}/{total}: {name}…", BLUE)
@@ -428,22 +609,37 @@ class AnalyzerApp(QMainWindow):
         counts = {status: sum(r.status == status for r in results) for status in
                   (core.STATUS_OK, core.STATUS_PARTIAL, core.STATUS_ERROR, core.STATUS_CANCELLED, core.STATUS_SKIPPED)}
         total_videos = sum(len(r.videos) for r in results)
-        self.summary_path_label.setText(payload["summaries"])
-        self.videos_path_label.setText(payload["videos"])
+        self.summary_path_label.setText(f"channel_summaries.md · {payload['summaries']}")
+        self.videos_path_label.setText(f"all_videos.md · {payload['videos']}")
         self._set_idle_state()
-        self.progress_bar.setValue(100)
-        self._update_stats(len(results), len(results))
+        self.channels_completed = sum(
+            result.status != core.STATUS_SKIPPED for result in results
+        )
+        self._update_stats(self.channels_completed, len(results))
+        if not payload["cancelled"]:
+            self.progress_bar.setValue(100)
+        elapsed = max(0.0, time.monotonic() - self.scan_started_at) if self.scan_started_at else 0.0
+        run_summary = (
+            f"run_id={self.session_id} | elapsed={elapsed:.1f}s | "
+            f"channels_ok={counts[core.STATUS_OK]} | "
+            f"channels_partial={counts[core.STATUS_PARTIAL]} | "
+            f"channels_error={counts[core.STATUS_ERROR]} | "
+            f"channels_skipped={counts[core.STATUS_SKIPPED]} | videos={total_videos}"
+        )
         if payload["cancelled"]:
             self._set_status(f"Scan cancelled. Partial reports written ({total_videos} videos).", YELLOW)
-            self._log(core.LEVEL_WARNING, "CANCELLED", f"Partial scan: {counts[core.STATUS_OK]} OK, {counts[core.STATUS_PARTIAL]} partial, {counts[core.STATUS_ERROR]} errors.")
+            self._log(core.LEVEL_WARNING, "CANCELLED", "Scan was cancelled; partial reports were written.")
+            self._log(core.LEVEL_WARNING, "RUN_SUMMARY", run_summary)
         elif counts[core.STATUS_ERROR] or counts[core.STATUS_PARTIAL]:
             self._set_status("Scan finished with limitations. Review the log and reports.", YELLOW)
-            self._log(core.LEVEL_WARNING, "COMPLETED_WITH_LIMITATIONS", f"{counts[core.STATUS_OK]} OK, {counts[core.STATUS_PARTIAL]} partial, {counts[core.STATUS_ERROR]} errors; {total_videos} videos.")
+            self._log(core.LEVEL_WARNING, "COMPLETED_WITH_LIMITATIONS", "Some channels returned incomplete data or errors.")
+            self._log(core.LEVEL_WARNING, "RUN_SUMMARY", run_summary)
         else:
             self._set_status(f"Scan complete: {total_videos} videos from {len(results)} channels.", GREEN)
-            self._log(core.LEVEL_SUCCESS, "COMPLETED", f"All {len(results)} channels completed; {total_videos} videos collected.")
-        self._log(core.LEVEL_SUCCESS, "", f"Report: {payload['summaries']}")
-        self._log(core.LEVEL_SUCCESS, "", f"Report: {payload['videos']}")
+            self._log(core.LEVEL_SUCCESS, "COMPLETED", "Every channel completed without reported limitations.")
+            self._log(core.LEVEL_SUCCESS, "RUN_SUMMARY", run_summary)
+        self._log(core.LEVEL_SUCCESS, "REPORT_WRITTEN", f"channel_summaries.md | {payload['summaries']}")
+        self._log(core.LEVEL_SUCCESS, "REPORT_WRITTEN", f"all_videos.md | {payload['videos']}")
         if self.close_when_done:
             QTimer.singleShot(250, self.close)
 
@@ -454,14 +650,7 @@ class AnalyzerApp(QMainWindow):
 
     def _tick_timer(self) -> None:
         if self.scanning:
-            done, total = 0, len(self.entries)
-            text = self.stats_label.text()
-            try:
-                first = text.split("·", 1)[0].strip().split(":", 1)[1].strip()
-                done = int(first.split("/", 1)[0])
-            except (IndexError, ValueError):
-                pass
-            self._update_stats(done, total)
+            self._update_stats(self.channels_completed, len(self.entries))
 
     def _open_output_folder(self) -> None:
         folder = self.output_label.text().strip()
@@ -498,7 +687,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("YouTube Channel Analyzer")
     window = AnalyzerApp()
-    window.show()
+    window.showMaximized()
     return app.exec()
 
 

@@ -31,6 +31,7 @@ from __future__ import annotations
 import re
 import shutil
 import threading
+import time
 from functools import lru_cache
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
@@ -812,6 +813,16 @@ def scan_channel(
 
     undated = sum(1 for v in result.videos if v.upload_date is None)
     without_duration = sum(1 for v in result.videos if v.duration_seconds is None)
+    if verbose and on_log is not None:
+        for video_number, video in enumerate(result.videos, start=1):
+            on_log(
+                LEVEL_DEBUG,
+                "VIDEO_METADATA",
+                f"{entry.name} | {video_number}/{len(result.videos)} | "
+                f"id={video.video_id} | date={format_date(video.upload_date)} | "
+                f"duration={format_duration_table(video.duration_seconds)} | "
+                f"title={video.title}",
+            )
     if undated:
         result.notes.append(
             f"{undated} video(s) have no upload date in flat metadata "
@@ -872,12 +883,14 @@ def scan_all_channels(
             results.append(skipped)
             continue
 
+        channel_started = time.monotonic()
         if on_log is not None:
             on_log(
                 LEVEL_INFO,
-                "",
-                f"[{index}/{total}] Scanning channel: {entry.name} "
-                f"({entry.videos_url})",
+                "CHANNEL_START",
+                f"Channel {index}/{total} | name={entry.name} | "
+                f"category={entry.category} | interest={entry.interest_rate} | "
+                f"metadata_url={entry.videos_url}",
             )
 
         result = scan_channel(
@@ -888,34 +901,37 @@ def scan_all_channels(
             cancel_event=cancel_event,
             on_log=on_log,
         )
+        elapsed = time.monotonic() - channel_started
         results.append(result)
         videos_found += len(result.videos)
+        dated_count = sum(video.upload_date is not None for video in result.videos)
+        duration_count = sum(video.duration_seconds is not None for video in result.videos)
+        summary = (
+            f"Channel {index}/{total} | status={result.status} | "
+            f"videos={len(result.videos)} | dates={dated_count}/{len(result.videos)} | "
+            f"durations={duration_count}/{len(result.videos)} | elapsed={elapsed:.1f}s"
+        )
 
         if result.status == STATUS_CANCELLED:
             cancelled = True
             if on_log is not None:
-                on_log(LEVEL_WARNING, "CANCELLED", "Scan cancelled by user.")
+                on_log(LEVEL_WARNING, "CANCELLED", f"{summary} | cancellation requested")
         elif result.status == STATUS_OK:
             if on_log is not None:
-                on_log(
-                    LEVEL_SUCCESS,
-                    "",
-                    f"[{index}/{total}] {entry.name}: {len(result.videos)} videos collected.",
-                )
+                on_log(LEVEL_SUCCESS, "CHANNEL_COMPLETE", f"{entry.name} | {summary}")
         elif result.status == STATUS_PARTIAL:
             if on_log is not None:
                 on_log(
                     LEVEL_WARNING,
                     result.error_code or "PARTIAL",
-                    f"[{index}/{total}] {entry.name}: partial data "
-                    f"({len(result.videos)} videos). {result.error_message}",
+                    f"{entry.name} | {summary} | {result.error_message}",
                 )
         else:
             if on_log is not None:
                 on_log(
                     LEVEL_ERROR,
                     result.error_code or "ERROR",
-                    f"[{index}/{total}] {entry.name}: {result.error_message}",
+                    f"{entry.name} | {summary} | {result.error_message}",
                 )
 
         if on_progress is not None:

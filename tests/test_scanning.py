@@ -101,6 +101,35 @@ class TestScanChannel(unittest.TestCase):
             core.scan_channel(self.entry)
         self.assertEqual(FakeYDL.calls[0][2]["js_runtimes"], expected)
 
+    def test_channel_result_log_contains_data_coverage_and_elapsed_time(self):
+        logs = []
+        results = core.scan_all_channels(
+            [self.entry],
+            on_log=lambda level, code, message: logs.append((level, code, message)),
+        )
+        self.assertEqual(results[0].status, core.STATUS_OK)
+        codes = [code for _level, code, _message in logs]
+        self.assertIn("CHANNEL_START", codes)
+        self.assertIn("CHANNEL_COMPLETE", codes)
+        summary = next(message for _level, code, message in logs if code == "CHANNEL_COMPLETE")
+        self.assertIn("videos=3", summary)
+        self.assertIn("dates=3/3", summary)
+        self.assertIn("durations=3/3", summary)
+        self.assertIn("elapsed=", summary)
+
+    def test_verbose_log_includes_each_flat_video_metadata_row(self):
+        logs = []
+        result = core.scan_channel(
+            self.entry,
+            verbose=True,
+            on_log=lambda level, code, message: logs.append((level, code, message)),
+        )
+        video_rows = [row for level, code, row in logs if code == "VIDEO_METADATA"]
+        self.assertEqual(result.status, core.STATUS_OK)
+        self.assertEqual(len(video_rows), len(result.videos))
+        self.assertIn("video-0", video_rows[0])
+        self.assertIn("Video 0", video_rows[0])
+
     def test_cancel_skips_remaining_channels_and_keeps_results(self):
         cancel = threading.Event()
         entries = [
