@@ -40,7 +40,7 @@ class ScanWorker(QObject):
                 try:
                     opts = {
                         "quiet": True, "no_warnings": True, "ignoreerrors": True,
-                        "extract_flat": False, "skip_download": True,
+                        "extract_flat": "in_playlist", "skip_download": True,
                         "playlistend": 100, "noplaylist": False,
                         "socket_timeout": 25, "retries": 2, "fragment_retries": 1,
                         "extractor_retries": 2, "cachedir": False,
