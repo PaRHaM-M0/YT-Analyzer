@@ -197,13 +197,23 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    if "--self-test" in sys.argv:
+        import tempfile
+        channels = parse_channels("## Test\\n- **Smoke test channel** - https://www.youtube.com/@smoketest")
+        if len(channels) != 1 or channels[0].name != "Smoke test channel":
+            raise RuntimeError("Input parser self-test failed")
+        with tempfile.TemporaryDirectory() as folder:
+            paths = render_reports(channels, {channels[0].url: [Video("Smoke test video", "https://www.youtube.com/watch?v=test", "20260101", 90)]}, {}, Path(folder))
+            if not all(path.exists() and path.stat().st_size for path in paths):
+                raise RuntimeError("Report generation self-test failed")
+        return 0
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
     window = MainWindow()
     window.show()
-    sys.exit(app.exec())
+    return app.exec()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
