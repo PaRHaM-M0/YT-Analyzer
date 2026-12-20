@@ -18,7 +18,7 @@ A Windows desktop app that analyzes up to the 100 most recent public videos for 
 
 Double-click `build.bat`. It creates a virtual environment, installs dependencies, and builds an onedir app in `dist\YouTubeChannelAnalyzer\`. Keep the entire folder together and run `YouTubeChannelAnalyzer.exe` inside it. The onedir layout avoids packing every dependency into a single executable; it may reduce antivirus false positives compared with one-file packaging, but it cannot guarantee that Microsoft Defender will not warn.
 
-GitHub Actions builds and smoke-tests the Windows app on pushes to this development branch. Open the workflow run and download the `YouTubeChannelAnalyzer-Windows` artifact.
+GitHub Actions builds and smoke-tests the Windows app on pushes to this development branch. Open the workflow run and download the `YouTubeChannelAnalyzer-Windows` artifact. During a scan, the window shows timestamped activity, the current channel/video stage, elapsed time, yt-dlp diagnostics, warnings, and stable error codes such as `YOUTUBE_RATE_LIMITED`, `NETWORK_TIMEOUT`, `VIDEO_PRIVATE_OR_RESTRICTED`, `CHANNEL_URL_INVALID`, and `YTDLP_EXTRACTION_ERROR`. Raw yt-dlp debug messages are filtered for useful retrieval events; excessive debug output is capped, while warnings and errors remain visible.
 
 ## Reports
 
