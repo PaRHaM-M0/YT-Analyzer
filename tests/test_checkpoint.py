@@ -1,5 +1,6 @@
 """Checkpoint and metadata-coverage regression tests."""
 
+import json
 import os
 import sys
 import tempfile
@@ -41,6 +42,16 @@ class TestCheckpoint(unittest.TestCase):
         self.assertEqual(loaded[0].videos[0].upload_date, date(2025, 2, 3))
         self.assertIsNone(loaded[0].videos[1].upload_date)
         self.assertIsNone(loaded[0].videos[1].duration_seconds)
+
+    def test_checkpoint_identity_is_validated(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "state.json"
+            core.save_scan_checkpoint(path, {0: self._result(self.entries[0])})
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload["checkpoint_id"] = "different-state"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "identity"):
+                core.load_scan_checkpoint(path, self.entries)
 
     def test_cancel_preserves_completed_results_and_next_run_resumes(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -542,6 +542,13 @@ CHECKPOINT_SCHEMA_VERSION = 1
 _CHECKPOINT_STATUSES = {STATUS_OK, STATUS_PARTIAL, STATUS_ERROR}
 
 
+def checkpoint_directory() -> Path:
+    """Return the per-user checkpoint directory."""
+    base = os.environ.get("LOCALAPPDATA")
+    state_root = Path(base) if base else Path.home() / ".local" / "share"
+    return state_root / "YouTubeChannelAnalyzer" / "checkpoints"
+
+
 def scan_checkpoint_path(
     channel_file: str | Path,
     output_dir: str | Path,
@@ -560,11 +567,7 @@ def scan_checkpoint_path(
     checkpoint_key = hashlib.sha256(
         f"{source_digest}:{channels_digest}:{output_identity}".encode("utf-8")
     ).hexdigest()
-    base = os.environ.get("LOCALAPPDATA")
-    state_root = (
-        Path(base) if base else Path.home() / ".local" / "share"
-    ) / "YouTubeChannelAnalyzer" / "checkpoints"
-    return state_root / f"{checkpoint_key}.json"
+    return checkpoint_directory() / f"{checkpoint_key}.json"
 
 
 def _checkpoint_result_to_dict(index: int, result: ChannelResult) -> dict:
@@ -598,6 +601,7 @@ def save_scan_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
+        "checkpoint_id": path.stem,
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "results": [
             _checkpoint_result_to_dict(index, result)
@@ -631,6 +635,8 @@ def load_scan_checkpoint(
         payload = json.load(stream)
     if payload.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
         raise ValueError("Checkpoint version is not supported.")
+    if payload.get("checkpoint_id") != path.stem:
+        raise ValueError("Checkpoint identity does not match its file name.")
     loaded: dict[int, ChannelResult] = {}
     for item in payload.get("results", []):
         index = int(item["index"])
@@ -1527,6 +1533,7 @@ __all__ = [
     "classify_error",
     "scan_channel",
     "scan_all_channels",
+    "checkpoint_directory",
     "scan_checkpoint_path",
     "save_scan_checkpoint",
     "load_scan_checkpoint",

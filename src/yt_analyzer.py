@@ -93,6 +93,7 @@ class AnalyzerApp(QMainWindow):
         self.channels_completed = 0
         self.error_count = 0
         self.close_when_done = False
+        self.selected_checkpoint_path: Path | None = None
         self._build_ui()
         self._set_idle_state()
         self.poll_timer = QTimer(self)
@@ -233,6 +234,23 @@ class AnalyzerApp(QMainWindow):
         self.resume_check.setChecked(True)
         self.resume_check.setToolTip("Reuse completed channel data for this input file and reports folder; failed channels are retried.")
         options_layout.addWidget(self.resume_check)
+        checkpoint_buttons = QHBoxLayout()
+        self.checkpoint_button = QPushButton("Choose previous scan state…")
+        self.checkpoint_button.setObjectName("ToolButton")
+        self.checkpoint_button.clicked.connect(self._choose_checkpoint)
+        checkpoint_buttons.addWidget(self.checkpoint_button, 1)
+        self.auto_checkpoint_button = QPushButton("Auto")
+        self.auto_checkpoint_button.setObjectName("ToolButton")
+        self.auto_checkpoint_button.setToolTip("Use the state that matches the selected channel list and reports folder.")
+        self.auto_checkpoint_button.clicked.connect(self._clear_checkpoint_selection)
+        checkpoint_buttons.addWidget(self.auto_checkpoint_button)
+        options_layout.addLayout(checkpoint_buttons)
+        self.checkpoint_label = QLabel("Automatic match: current channel list and reports folder")
+        self.checkpoint_label.setWordWrap(True)
+        self.checkpoint_label.setStyleSheet(f"color: {DIM}; font-size: 8.5pt;")
+        options_layout.addWidget(self.checkpoint_label)
+        self.resume_check.toggled.connect(self.checkpoint_button.setEnabled)
+        self.resume_check.toggled.connect(self.auto_checkpoint_button.setEnabled)
         self.diagnostics_button = QPushButton("Diagnostics")
         self.diagnostics_button.setObjectName("ToolButton")
         self.diagnostics_button.clicked.connect(self._run_diagnostics)
@@ -477,6 +495,26 @@ class AnalyzerApp(QMainWindow):
                 self.events.put(("diagnostics_done", None))
         threading.Thread(target=work, daemon=True, name="diagnostics").start()
 
+    def _clear_checkpoint_selection(self) -> None:
+        self.selected_checkpoint_path = None
+        self.checkpoint_label.setText("Automatic match: current channel list and reports folder")
+
+    def _choose_checkpoint(self) -> None:
+        start_dir = (
+            self.selected_checkpoint_path.parent
+            if self.selected_checkpoint_path is not None
+            else core.checkpoint_directory()
+        )
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose a previous scan state",
+            str(start_dir),
+            "Analyzer scan states (*.json)",
+        )
+        if selected:
+            self.selected_checkpoint_path = Path(selected)
+            self.checkpoint_label.setText(f"Selected state: {self.selected_checkpoint_path.name}")
+
     def _start_scan(self) -> None:
         if self.scanning:
             return
@@ -502,6 +540,17 @@ class AnalyzerApp(QMainWindow):
         browser_name = self.browser_combo.currentData()
         cookies = (browser_name, None, None, None) if browser_name else None
         verbose = self.verbose_check.isChecked()
+        expected_checkpoint = core.scan_checkpoint_path(file_path, out_path, self.entries)
+        checkpoint_path = expected_checkpoint if self.resume_check.isChecked() else None
+        if checkpoint_path is not None and self.selected_checkpoint_path is not None:
+            if self.selected_checkpoint_path.stem != expected_checkpoint.stem:
+                QMessageBox.warning(
+                    self,
+                    "Checkpoint does not match",
+                    "The selected scan state was created for a different channel list or reports folder. Choose the matching state or clear the selection.",
+                )
+                return
+            checkpoint_path = self.selected_checkpoint_path
         self.cancel_event = threading.Event()
         self.session_id = uuid.uuid4().hex[:10].upper()
         self.total_videos_found = 0
