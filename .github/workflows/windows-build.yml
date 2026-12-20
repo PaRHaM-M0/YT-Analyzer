@@ -34,9 +34,8 @@ jobs:
           python -m pip download --only-binary=:all: --dest dependency-package/dependencies/wheelhouse -r requirements.txt
           Copy-Item requirements.txt dependency-package/requirements.txt
           Copy-Item setup_dependencies.bat dependency-package/setup_dependencies.bat
-          Compress-Archive -Path dependency-package/* -DestinationPath dist/YouTubeAnalyzer-Dependencies-Windows.zip -Force
       - uses: actions/upload-artifact@v4
         with:
           name: YouTubeAnalyzer-Dependencies-Windows
-          path: dist/YouTubeAnalyzer-Dependencies-Windows.zip
+          path: dependency-package/
           if-no-files-found: error
