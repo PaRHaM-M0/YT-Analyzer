@@ -4,7 +4,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QProgressBar, QPushButton, QTextEdit, QVBoxLayout, QWidget,
@@ -29,11 +29,13 @@ class ScanWorker(QObject):
     @Slot()
     def run(self):
         try:
+            self.progress.emit(0, len(self.channels), "Loading yt-dlp metadata engine…")
+            self.log.emit("Loading the YouTube metadata engine. The first scan may take longer while dependencies initialize.")
             import yt_dlp
             results: dict[str, list[Video]] = {}
             errors: dict[str, str] = {}
             for i, channel in enumerate(self.channels, 1):
-                self.progress.emit(i - 1, len(self.channels), channel.name)
+                self.progress.emit(i - 1, len(self.channels), f"Channel {i}/{len(self.channels)} — {channel.name}; loading up to 100 recent videos…")
                 self.log.emit(f"[{i}/{len(self.channels)}] Scanning: {channel.name}")
                 try:
                     opts = {
@@ -46,8 +48,11 @@ class ScanWorker(QObject):
                     with yt_dlp.YoutubeDL(opts) as ydl:
                         info = ydl.extract_info(channel.url.rstrip("/") + "/videos", download=False)
                     entries = (info or {}).get("entries") or []
+                    entries = entries[:100]
                     found: list[Video] = []
-                    for entry in entries:
+                    self.log.emit(f"  Found {len(entries)} video entries; retrieving dates and durations…")
+                    for video_index, entry in enumerate(entries, 1):
+                        self.progress.emit(i - 1, len(self.channels), f"Channel {i}/{len(self.channels)} — video {video_index}/{len(entries)}: {channel.name}")
                         if not entry:
                             continue
                         # Non-flat channel extraction normally includes all fields; resolve sparse entries individually.
@@ -68,6 +73,7 @@ class ScanWorker(QObject):
                         upload_date = str(entry.get("upload_date") or "")
                         found.append(Video(str(entry.get("title") or "(Untitled)"), video_url, upload_date, int(entry["duration"]) if entry.get("duration") is not None else -1))
                     results[channel.url] = found[:100]
+                    self.log.emit(f"  Completed: {len(found)} videos processed.")
                     if not found:
                         errors[channel.url] = "No public videos were found, or YouTube returned no channel data."
                 except Exception as exc:
@@ -113,8 +119,16 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         self.progress.setValue(0)
         layout.addWidget(self.progress)
+        status_row = QHBoxLayout()
         self.status = QLabel("Ready")
-        layout.addWidget(self.status)
+        self.elapsed = QLabel("Elapsed: 00:00")
+        status_row.addWidget(self.status, 1)
+        status_row.addWidget(self.elapsed)
+        layout.addLayout(status_row)
+        self.elapsed_seconds = 0
+        self.elapsed_timer = QTimer(self)
+        self.elapsed_timer.setInterval(1000)
+        self.elapsed_timer.timeout.connect(self.update_elapsed)
         self.log_view = QTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setPlaceholderText("Progress and per-channel status will appear here.")
@@ -124,6 +138,12 @@ class MainWindow(QMainWindow):
         self.start_btn.clicked.connect(self.start_scan)
         layout.addWidget(self.start_btn)
         self.setCentralWidget(root)
+
+    @Slot()
+    def update_elapsed(self):
+        self.elapsed_seconds += 1
+        minutes, seconds = divmod(self.elapsed_seconds, 60)
+        self.elapsed.setText(f"Elapsed: {minutes:02d}:{seconds:02d}")
 
     @Slot()
     def choose_file(self):
@@ -171,6 +191,9 @@ class MainWindow(QMainWindow):
         worker.failed.connect(self.thread.quit)
         self.thread.finished.connect(worker.deleteLater)
         self.thread.finished.connect(self.thread.deleteLater)
+        self.elapsed_seconds = 0
+        self.elapsed.setText("Elapsed: 00:00")
+        self.elapsed_timer.start()
         self.thread.start()
 
     @Slot(int, int, str)
@@ -181,6 +204,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str, str)
     def on_done(self, summary, videos):
+        self.elapsed_timer.stop()
         self.start_btn.setEnabled(True)
         self.choose_btn.setEnabled(True)
         self.status.setText("Reports are ready")
@@ -189,6 +213,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def on_failed(self, details):
+        self.elapsed_timer.stop()
         self.start_btn.setEnabled(True)
         self.choose_btn.setEnabled(True)
         self.status.setText("Analysis stopped with an error")
