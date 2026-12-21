@@ -44,8 +44,8 @@ class TestPySide6Application(unittest.TestCase):
         self.assertIn("Data API", self.api_window.windowTitle())
         self.assertTrue(self.api_window.key_input.isEnabled())
         self.assertEqual(self.api_window.key_input.echoMode(), self.api_window.key_input.EchoMode.Password)
-        self.assertTrue(self.api_window.start_button.isEnabled())
-        self.assertEqual(self.api_window.guide_button.text(), "Open API-key setup guide")
+        self.assertFalse(self.api_window.start_button.isEnabled())  # requires channels, selection, and a key
+        self.assertEqual(self.api_window.guide_button.text(), "How to get a key")
         self.assertFalse(self.api_window.review_channels_button.isEnabled())
 
     def test_channel_picker_is_six_columns_and_select_all_controls_work(self):
