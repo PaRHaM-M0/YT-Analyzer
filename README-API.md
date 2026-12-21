@@ -2,25 +2,15 @@
 
 A separate PySide6 app that reads a Markdown channel list and uses the official YouTube Data API v3 to produce `channel_summaries.md` and `all_videos.md`. It does not import or invoke yt-dlp, read browser cookies, sign in to YouTube, or download media.
 
-## Start on Windows (source-only package)
+## Start on Windows
 
 1. Install Python 3.10+ from its official source.
-2. Extract the ZIP and inspect the plain-text source files before running them.
-3. In Command Prompt, open the extracted folder and install the single declared GUI dependency yourself:
+2. Extract the ZIP and, if desired, inspect the plain-text source files.
+3. In Command Prompt, open the extracted folder and install the GUI dependency once: `python -m pip install -r requirements-api.txt`.
+4. Double-click `run_api.bat` to start the app. The launcher only checks for Python/PySide6 and starts the app; it does not install packages or download an executable.
+5. Follow [the complete API key guide](docs/YOUTUBE_DATA_API_KEY_GUIDE.md), then paste your key into the app, choose an input `.md`, select channels, choose an output folder, and click **Start API scan**.
 
-   ```bat
-   python -m pip install -r requirements-api.txt
-   ```
-
-4. Start the app explicitly:
-
-   ```bat
-   python src\yt_api_analyzer.py
-   ```
-
-5. Follow [the complete API key guide](docs/YOUTUBE_DATA_API_KEY_GUIDE.md), then paste your key into the app, choose an input `.md`, use **Review channels…** to select channels, choose an output folder, and click **Start API scan**.
-
-The source ZIP deliberately contains no `.bat`, `.exe`, installer, or auto-install launcher. Installing Python packages and starting the app are separate commands you run yourself. See [`SECURITY-API.md`](SECURITY-API.md) for a concise description of the package's network and file-access behavior.
+The ZIP contains source code and a plain-text `.bat` launcher, but no `.exe`, installer, or auto-start mechanism. See [`SECURITY-API.md`](SECURITY-API.md) for the package's network and file-access behavior.
 
 The app does not save or log the API key. Public publication timestamps come from `snippet.publishedAt` and are displayed as UTC dates. If a timestamp is not returned, the report says `Unknown` rather than estimating it. It targets 100 eligible videos per channel (duration at least 65 seconds), scanning at most 180 recent candidates. The candidate cap adapts to the share under 180 seconds in the first sample. Results below 100 eligible videos are marked partial. Requests are serialized with a 0.5-second minimum interval.
 

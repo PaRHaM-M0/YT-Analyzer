@@ -71,9 +71,9 @@
 
 ## بخش ۲: اجرای برنامه
 
-1. ZIP را باز کن و فایل‌های متنی را بررسی کن. این بسته نسخهٔ source-only است و عمداً فایل اجرایی، installer یا `.bat` launcher ندارد.
-2. در Command Prompt و در پوشهٔ استخراج‌شده، وابستگی GUI را با فرمان صریح نصب کن: `python -m pip install -r requirements-api.txt`.
-3. برنامه را جداگانه و با فرمان صریح اجرا کن: `python src\yt_api_analyzer.py`.
+1. ZIP را باز کن و فایل‌های متنی را بررسی کن؛ بسته شامل launcher سادهٔ `run_api.bat` است، نه فایل اجرایی یا installer.
+2. در Command Prompt و در پوشهٔ استخراج‌شده، وابستگی GUI را یک بار نصب کن: `python -m pip install -r requirements-api.txt`.
+3. برای اجرای برنامه، روی `run_api.bat` دوبار کلیک کن. این فایل فقط وجود Python/PySide6 را بررسی می‌کند و برنامه را اجرا می‌کند؛ خودش چیزی نصب یا دانلود نمی‌کند.
 4. API key را در کادر **API key** بچسبان. کادر به‌صورت پیش‌فرض مخفی است؛ **Show** فقط برای بررسی موقت است.
 5. فایل Markdown کانال‌ها را با **Choose .md…** انتخاب کن.
 6. **Review channels…** را بزن تا جدول شش‌ستونه باز شود. همهٔ کانال‌ها ابتدا انتخاب شده‌اند؛ موردها را تکی تغییر بده یا **Select all / Deselect all** را بزن و سپس **Apply selection** را انتخاب کن.

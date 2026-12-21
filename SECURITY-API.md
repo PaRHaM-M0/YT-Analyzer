@@ -1,6 +1,6 @@
-# Security notes — Data API source package
+# Security notes — Data API Windows package
 
-This is a source-code package, not a Windows executable. It intentionally contains no `.exe`, `.dll`, `.bat`, PowerShell script, installer, or auto-start mechanism. Review the plain-text Python files before running them.
+This is a source-code package, not a Windows executable. It contains one plain-text `.bat` launcher that checks Python/PySide6 and starts the app; it does not install packages or download an executable. The package contains no `.exe`, `.dll`, PowerShell script, installer, or auto-start mechanism. Review the plain-text files before running them.
 
 ## What the application does
 
@@ -11,7 +11,7 @@ This is a source-code package, not a Windows executable. It intentionally contai
 
 ## What it does not do
 
-- It does not invoke a shell or start another process.
-- It does not read browser cookies, access browser profiles, sign in to Google/YouTube, download media, or install itself/start automatically.
+- The Python application does not invoke a shell or spawn child processes. The `.bat` file starts the Python GUI only after the user double-clicks it.
+- It does not read browser cookies, access browser profiles, sign in to Google/YouTube, download media, install packages automatically, or start automatically.
 
 These notes describe the reviewed source behavior; they are not a guarantee that every antivirus product will produce no heuristic alerts. There is no compiled binary or code-signing certificate in this package. For the exact archive digest, compare the accompanying `.sha256` file after downloading over HTTPS.
