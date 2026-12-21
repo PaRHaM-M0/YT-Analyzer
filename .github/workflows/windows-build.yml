@@ -58,7 +58,7 @@ jobs:
         run: |
           $root = "staging-code/YouTubeChannelAnalyzer"
           New-Item -ItemType Directory -Force -Path $root | Out-Null
-          Copy-Item README.md, run.bat, setup_dependencies.bat $root/
+          Copy-Item README.md, run.bat, setup_dependencies.bat, build_windows.bat $root/
           Copy-Item -Recurse src, tests, .github $root/
           Compress-Archive -Path $root -DestinationPath YouTubeChannelAnalyzer-code.zip
       - name: Stage dependency ZIP

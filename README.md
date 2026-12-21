@@ -88,6 +88,8 @@ The test suite covers Markdown parsing and deduplication, YouTube channel URL ha
 
 ## Build and artifacts
 
+On Windows, extract the source ZIP and double-click `build_windows.bat` to create a distributable PyInstaller application. The script creates an isolated `.venv-build`, installs the declared runtime and build dependencies, builds the app, and creates both `dist\\YouTubeChannelAnalyzer\\YouTubeChannelAnalyzer.exe` (with its required `_internal` folder) and `dist\\YouTubeChannelAnalyzer-windows.zip`. Share or move the complete folder/ZIP; do not copy the EXE by itself.
+
 The GitHub Actions workflow `.github/workflows/windows-build.yml` runs tests on Windows, builds the PyInstaller onedir app, and publishes separate artifacts:
 
 - `YouTubeChannelAnalyzer-code.zip` — source, docs, tests, workflow and launch scripts for the yt-dlp edition.
