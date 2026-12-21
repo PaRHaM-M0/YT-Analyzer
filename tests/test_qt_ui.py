@@ -65,7 +65,7 @@ class TestPySide6Application(unittest.TestCase):
     def test_cancel_button_exists_and_is_disabled_until_scan(self):
         self.assertEqual(self.window.cancel_button.text(), "Cancel")
         self.assertFalse(self.window.cancel_button.isEnabled())
-        self.assertTrue(self.window.start_button.isEnabled())
+        self.assertFalse(self.window.start_button.isEnabled())  # requires a valid channel list before starting
 
     def test_required_controls_and_outputs_exist(self):
         self.assertTrue(self.window.file_button.isEnabled())
@@ -88,10 +88,10 @@ class TestPySide6Application(unittest.TestCase):
         self.window._log("info", "TEST_INFO", "blue info")
         self.window._log("success", "TEST_SUCCESS", "green success")
         log = self.window.log_view.toHtml()
-        self.assertIn("#c62828", log)
-        self.assertIn("#9a6700", log)
-        self.assertIn("#007aff", log)
-        self.assertIn("#248a3d", log)
+        self.assertIn("#b42332", log)
+        self.assertIn("#8a5b00", log)
+        self.assertIn("#185abc", log)
+        self.assertIn("#18794e", log)
 
     def test_copy_log_copies_complete_structured_entries(self):
         self.window._log("error", "TEST_ERROR", "diagnostic detail")
