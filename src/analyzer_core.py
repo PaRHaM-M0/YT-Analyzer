@@ -4,8 +4,8 @@ YouTube Channel Analyzer — core logic.
 This module contains every non-GUI part of the application:
 
 * Markdown channel-list parsing (names, URLs, categories, interest rates)
-* Channel scanning with yt-dlp (flat playlist metadata only — no video
-  downloads, no paid API, and no redundant per-video detail requests)
+* Channel scanning with yt-dlp: flat channel listings plus throttled exact
+  per-video metadata requests; no media downloads and no paid API
 * Weighted recency analysis (15/30/30/25 groups with weights 4/3/2/1)
 * Markdown report generation (exactly two files)
 * Actionable error classification with stable error codes
@@ -15,10 +15,9 @@ Design notes
 * ``yt-dlp`` is imported optionally so the module (and its tests) keep
   working on machines where the dependency is not installed yet.  In that
   case every scan simply reports the ``MISSING_DEPENDENCY`` error code.
-* Scanning uses ``extract_flat`` so each channel costs a single metadata
-  request.  Per-video detail extraction is deliberately avoided: it would
-  multiply the request count by up to 100x and only repeat the same
-  sign-in / rate-limit errors YouTube returns.
+* Channel listings are read flat, then each video is queried for its exact
+  upload date. No media is downloaded. Requests are sequential and throttled
+  because date accuracy is more important than scan speed.
 * Cancellation is cooperative: a ``threading.Event`` is checked between
   channels, and the capturing logger raises ``DownloadCancelled`` (which
   yt-dlp always re-raises, even with ``ignoreerrors``) as soon as the
@@ -40,7 +39,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 # ---------------------------------------------------------------------------
 # Optional yt-dlp import
@@ -62,6 +61,7 @@ except ImportError:  # pragma: no cover - depends on environment
 # ---------------------------------------------------------------------------
 
 MAX_VIDEOS_PER_CHANNEL = 100
+REQUEST_SLEEP_INTERVAL_SECONDS = 1.0
 
 # (number of videos, weight) groups, newest first.  15 newest videos get
 # weight 4, the next 30 get weight 3, the next 30 get weight 2 and the
@@ -79,6 +79,13 @@ WEEKDAYS: tuple[str, ...] = (
 )
 
 UNKNOWN = "Unknown"
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def strip_terminal_codes(message: object) -> str:
+    """Remove ANSI terminal formatting from logs and Markdown reports."""
+    return _ANSI_ESCAPE_RE.sub("", str(message))
+
 
 # Channel status values used in results and reports.
 STATUS_OK = "OK"
@@ -154,6 +161,8 @@ class ChannelResult:
     error_code: str = ""
     error_message: str = ""
     error_count: int = 0
+    exact_dates_verified: bool = False
+    failed_video_ids: list[str] = field(default_factory=list)
     channel_title: str = ""
     notes: list[str] = field(default_factory=list)
 
@@ -526,7 +535,7 @@ def classify_error(message: str) -> tuple[str, str]:
     The friendly text is always English and tells the user what to do next.
     Unknown messages fall back to ``UNKNOWN_ERROR`` with the raw text kept.
     """
-    text = (message or "").strip()
+    text = strip_terminal_codes(message or "").strip()
     for code, patterns, friendly in _COMPILED_ERROR_RULES:
         if any(pattern.search(text) for pattern in patterns):
             return code, friendly
@@ -538,7 +547,7 @@ def classify_error(message: str) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 
-CHECKPOINT_SCHEMA_VERSION = 1
+CHECKPOINT_SCHEMA_VERSION = 2
 _CHECKPOINT_STATUSES = {STATUS_OK, STATUS_PARTIAL, STATUS_ERROR}
 
 
@@ -577,6 +586,8 @@ def _checkpoint_result_to_dict(index: int, result: ChannelResult) -> dict:
         "error_code": result.error_code,
         "error_message": result.error_message,
         "error_count": result.error_count,
+        "exact_dates_verified": result.exact_dates_verified,
+        "failed_video_ids": result.failed_video_ids,
         "channel_title": result.channel_title,
         "notes": result.notes,
         "videos": [
@@ -633,7 +644,8 @@ def load_scan_checkpoint(
         return {}
     with path.open("r", encoding="utf-8") as stream:
         payload = json.load(stream)
-    if payload.get("schema_version") != CHECKPOINT_SCHEMA_VERSION:
+    schema_version = payload.get("schema_version")
+    if schema_version not in {1, CHECKPOINT_SCHEMA_VERSION}:
         raise ValueError("Checkpoint version is not supported.")
     if payload.get("checkpoint_id") != path.stem:
         raise ValueError("Checkpoint identity does not match its file name.")
@@ -648,7 +660,10 @@ def load_scan_checkpoint(
         videos: list[VideoInfo] = []
         for raw_video in item.get("videos", []):
             raw_date = raw_video.get("upload_date")
-            upload_date = date.fromisoformat(raw_date) if raw_date else None
+            upload_date = (
+                date.fromisoformat(raw_date)
+                if schema_version >= 2 and raw_date else None
+            )
             raw_duration = raw_video.get("duration_seconds")
             duration = int(raw_duration) if raw_duration is not None else None
             videos.append(
@@ -667,6 +682,8 @@ def load_scan_checkpoint(
             error_code=str(item.get("error_code") or ""),
             error_message=str(item.get("error_message") or ""),
             error_count=max(0, int(item.get("error_count", 0))),
+            exact_dates_verified=bool(item.get("exact_dates_verified", False)) if schema_version >= 2 else False,
+            failed_video_ids=[str(video_id) for video_id in item.get("failed_video_ids", [])],
             channel_title=str(item.get("channel_title") or ""),
             notes=[str(note) for note in item.get("notes", [])],
         )
@@ -679,6 +696,157 @@ def clear_scan_checkpoint(checkpoint_path: str | Path) -> None:
         Path(checkpoint_path).unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def _report_duration_seconds(value: str) -> Optional[int]:
+    value = value.strip()
+    if not value or value == UNKNOWN:
+        return None
+    try:
+        parts = [int(part) for part in value.split(":")]
+    except ValueError:
+        return None
+    if len(parts) == 2:
+        minutes, seconds = parts
+        return minutes * 60 + seconds
+    if len(parts) == 3:
+        hours, minutes, seconds = parts
+        return hours * 3600 + minutes * 60 + seconds
+    return None
+
+
+def load_previous_reports(
+    selected_report: str | Path,
+    entries: list[ChannelEntry],
+) -> dict[int, ChannelResult]:
+    """Import the summary/video report pair and map results by channel URL.
+
+    Reports without the exact-date marker are treated as legacy: their saved
+    dates are discarded and must be refreshed from per-video metadata.
+    """
+    selected = Path(selected_report)
+    if selected.name.lower() == "channel_summaries.md":
+        summary_path = selected
+        videos_path = selected.parent / "all_videos.md"
+    elif selected.name.lower() == "all_videos.md":
+        videos_path = selected
+        summary_path = selected.parent / "channel_summaries.md"
+    else:
+        raise ValueError("Select channel_summaries.md or all_videos.md from the previous report folder.")
+    if not summary_path.is_file() or not videos_path.is_file():
+        raise ValueError("Both channel_summaries.md and all_videos.md must be in the same folder.")
+
+    summary_text = summary_path.read_text(encoding="utf-8-sig")
+    videos_text = videos_path.read_text(encoding="utf-8-sig")
+    exact_marker = "Upload date source: Exact per-video metadata" in summary_text and "Upload date source: Exact per-video metadata" in videos_text
+
+    summary_records: dict[str, dict] = {}
+    details_start = summary_text.find("## Channel Details")
+    detail_text = summary_text[details_start:] if details_start >= 0 else ""
+    detail_pattern = re.compile(r"^### \d+\. (.+?)\s*$([\s\S]*?)(?=^### \d+\. |\Z)", re.MULTILINE)
+    ansi_pattern = re.compile(r"\x1b\[[0-9;]*m")
+    for match in detail_pattern.finditer(detail_text):
+        display_name, block = match.groups()
+        block = ansi_pattern.sub("", block)
+        values: dict[str, str] = {}
+        notes: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("- Note: "):
+                notes.append(line[len("- Note: "):])
+            elif line.startswith("- ") and ": " in line:
+                key, value = line[2:].split(": ", 1)
+                values[key] = value
+        channel_url = values.get("Channel URL", "")
+        if not channel_url:
+            continue
+        key = _normalize_url_key(channel_url)
+        summary_records[key] = {
+            "name": display_name,
+            "status": values.get("Status", STATUS_ERROR),
+            "error_code": values.get("Error code", ""),
+            "error_message": values.get("Error", ""),
+            "error_count": max(0, int(values.get("Scan errors", "0") or 0)),
+            "expected_videos": int(values.get("Videos collected", "0") or 0),
+            "notes": notes,
+        }
+
+    videos_records: dict[str, dict] = {}
+    section_pattern = re.compile(r"^## (.+?)\s*$([\s\S]*?)(?=^## |\Z)", re.MULTILINE)
+    row_pattern = re.compile(
+        r"^\|\s*(\d+)\s*\|\s*([^|]*?)\s*\|\s*([^|]*?)\s*\|\s*(.*?)\s*\|\s*(https?://[^|\s]+)\s*\|\s*$"
+    )
+    for match in section_pattern.finditer(videos_text):
+        display_name, block = match.groups()
+        channel_match = re.search(r"^Channel:\s*(https?://\S+)\s*$", block, re.MULTILINE)
+        if not channel_match:
+            continue
+        key = _normalize_url_key(channel_match.group(1))
+        videos: list[VideoInfo] = []
+        for line in block.splitlines():
+            row = row_pattern.match(line)
+            if not row:
+                continue
+            _number, raw_date, raw_duration, raw_title, video_url = row.groups()
+            parsed_url = urlsplit(video_url)
+            video_id = parse_qs(parsed_url.query).get("v", [""])[0]
+            if not video_id and parsed_url.netloc.lower().endswith("youtu.be"):
+                video_id = parsed_url.path.strip("/").split("/", 1)[0]
+            if not video_id:
+                continue
+            upload_date = None
+            if exact_marker and raw_date != UNKNOWN:
+                try:
+                    upload_date = date.fromisoformat(raw_date.strip())
+                except ValueError:
+                    upload_date = None
+            title = raw_title.replace(r"\|", "|").replace("\\\\", "\\").strip()
+            videos.append(
+                VideoInfo(
+                    video_id=video_id,
+                    title=title or UNKNOWN,
+                    url=video_url,
+                    upload_date=upload_date,
+                    duration_seconds=_report_duration_seconds(raw_duration),
+                )
+            )
+        videos_records[key] = {"name": display_name, "videos": videos}
+
+    imported: dict[int, ChannelResult] = {}
+    for index, entry in enumerate(entries):
+        key = _normalize_url_key(entry.url)
+        summary = summary_records.get(key)
+        if summary is None:
+            continue
+        videos_section = videos_records.get(key, {"videos": [], "name": summary["name"]})
+        videos = videos_section["videos"]
+        status = summary["status"]
+        error_code = summary["error_code"]
+        expected = summary["expected_videos"]
+        notes = list(summary["notes"])
+        if len(videos) != expected:
+            status = STATUS_PARTIAL
+            error_code = "REPORT_DATA_MISMATCH"
+            notes.append(
+                f"Previous reports declare {expected} video(s), but {len(videos)} row(s) were imported; channel will be rescanned."
+            )
+        imported[index] = ChannelResult(
+            entry=entry,
+            videos=videos,
+            status=status,
+            error_code=error_code,
+            error_message=summary["error_message"],
+            error_count=summary["error_count"] or int(status == STATUS_ERROR or bool(error_code)),
+            exact_dates_verified=exact_marker,
+            failed_video_ids=(
+                [video.video_id for video in videos if video.upload_date is None]
+                if exact_marker and error_code else []
+            ),
+            channel_title=str(videos_section.get("name") or summary["name"]),
+            notes=notes,
+        )
+    if not imported:
+        raise ValueError("No channels in the selected reports match the current channel list.")
+    return imported
 
 
 # ---------------------------------------------------------------------------
@@ -747,7 +915,7 @@ class _CapturingLogger:
 
     def debug(self, message: object) -> None:
         self._check_cancel()
-        text = str(message)
+        text = strip_terminal_codes(message)
         self.debug_messages.append(text)
         if self._verbose and self._on_log is not None:
             self._on_log(LEVEL_DEBUG, "", text)
@@ -755,18 +923,18 @@ class _CapturingLogger:
     def info(self, message: object) -> None:
         self._check_cancel()
         if self._verbose and self._on_log is not None:
-            self._on_log(LEVEL_DEBUG, "", str(message))
+            self._on_log(LEVEL_DEBUG, "", strip_terminal_codes(message))
 
     def warning(self, message: object) -> None:
         self._check_cancel()
-        text = str(message)
+        text = strip_terminal_codes(message)
         self.warnings.append(text)
         if self._on_log is not None:
             self._on_log(LEVEL_WARNING, "", text)
 
     def error(self, message: object) -> None:
         self._check_cancel()
-        text = str(message)
+        text = strip_terminal_codes(message)
         self.errors.append(text)
         if self._on_log is not None:
             self._on_log(LEVEL_ERROR, "", text)
@@ -790,22 +958,8 @@ def _entry_to_video(entry: dict) -> Optional[VideoInfo]:
         # instead of a fully qualified watch URL.
         url = f"https://www.youtube.com/watch?v={video_id}"
 
-    upload_date: Optional[date] = None
-    timestamp = entry.get("timestamp")
-    if isinstance(timestamp, (int, float)) and timestamp > 0:
-        try:
-            upload_date = datetime.fromtimestamp(timestamp, tz=timezone.utc).date()
-        except (OverflowError, OSError, ValueError):
-            upload_date = None
-    if upload_date is None:
-        raw_date = str(entry.get("upload_date") or entry.get("release_date") or "")
-        parsed = _parse_yyyymmdd(raw_date)
-        if parsed is not None:
-            upload_date = parsed
-    if upload_date is None:
-        release_ts = entry.get("release_timestamp")
-        if isinstance(release_ts, (int, float)) and release_ts > 0:
-            upload_date = datetime.fromtimestamp(release_ts, tz=timezone.utc).date()
+    raw_date = str(entry.get("upload_date") or entry.get("release_date") or "")
+    upload_date = _parse_yyyymmdd(raw_date)
 
     duration: Optional[int] = None
     raw_duration = entry.get("duration")
@@ -834,12 +988,156 @@ def _parse_yyyymmdd(raw: str) -> Optional[date]:
     return None
 
 
+def _exact_upload_date(info: dict) -> Optional[date]:
+    """Accept only dates backed by YouTube's full-precision upload timestamp.
+
+    yt-dlp may fall back to parsing a relative-age label when the exact
+    timestamp is absent. Requiring the full-precision timestamp prevents
+    those synthesized dates from entering the publishing-rate analysis.
+    """
+    timestamp = info.get("timestamp")
+    if not isinstance(timestamp, (int, float)) or timestamp <= 0:
+        return None
+    for key in ("upload_date", "release_date"):
+        raw = str(info.get(key) or "").strip()
+        parsed = _parse_yyyymmdd(raw)
+        if parsed is not None:
+            return parsed
+        if raw:
+            try:
+                return date.fromisoformat(raw[:10])
+            except ValueError:
+                pass
+    try:
+        return datetime.fromtimestamp(timestamp, tz=timezone.utc).date()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _sort_videos_newest_first(videos: list[VideoInfo]) -> list[VideoInfo]:
     """Dated videos newest-first, undated videos last (stable order)."""
     dated = [v for v in videos if v.upload_date is not None]
     undated = [v for v in videos if v.upload_date is None]
     dated.sort(key=lambda v: v.upload_date, reverse=True)  # type: ignore[arg-type]
     return dated + undated
+
+
+def _fetch_exact_video_metadata(
+    entry: ChannelEntry,
+    videos: list[VideoInfo],
+    *,
+    cookies_from_browser: Optional[tuple],
+    cancel_event: Optional[threading.Event],
+    on_log: Optional[LogCallback],
+) -> dict:
+    """Fetch each video's full metadata sequentially; no media is downloaded."""
+    if not videos:
+        return {"verified": True, "attempted": 0, "errors": [], "cancelled": False}
+    logger = _CapturingLogger(cancel_event=cancel_event, on_log=on_log, verbose=False)
+    ydl_opts: dict = {
+        "quiet": True,
+        "no_warnings": False,
+        "extract_flat": False,
+        "ignoreerrors": True,
+        "skip_download": True,
+        "socket_timeout": 30,
+        "retries": 5,
+        "extractor_retries": 5,
+        "sleep_interval_requests": REQUEST_SLEEP_INTERVAL_SECONDS,
+        "logger": logger,
+        "js_runtimes": detect_js_runtimes(),
+    }
+    if cookies_from_browser is not None:
+        ydl_opts["cookiesfrombrowser"] = cookies_from_browser
+
+    attempted = 0
+    synthetic_errors: list[str] = []
+    failed_video_ids: list[str] = []
+    cancelled = False
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:  # type: ignore[union-attr]
+            # Separate the channel-list request from the first video-page request too.
+            if cancel_event is not None:
+                cancelled = cancel_event.wait(REQUEST_SLEEP_INTERVAL_SECONDS)
+            else:
+                time.sleep(REQUEST_SLEEP_INTERVAL_SECONDS)
+            for number, video in enumerate(videos, start=1):
+                if cancelled:
+                    failed_video_ids.extend(item.video_id for item in videos[number - 1:])
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    failed_video_ids.extend(item.video_id for item in videos[number - 1:])
+                    break
+                error_start = len(logger.errors)
+                details = ydl.extract_info(video.url, download=False)
+                attempted += 1
+                if isinstance(details, dict):
+                    returned_id = str(details.get("id") or video.video_id)
+                    if returned_id != video.video_id:
+                        failed_video_ids.append(video.video_id)
+                        synthetic_errors.append(
+                            f"Metadata ID mismatch for {video.video_id}: received {returned_id}."
+                        )
+                    else:
+                        video.upload_date = _exact_upload_date(details)
+                        raw_duration = details.get("duration")
+                        if isinstance(raw_duration, (int, float)) and raw_duration >= 0:
+                            video.duration_seconds = int(round(raw_duration))
+                else:
+                    failed_video_ids.append(video.video_id)
+                    synthetic_errors.append(f"No detailed metadata returned for {video.video_id}.")
+
+                if on_log is not None and (
+                    number == len(videos) or number % 10 == 0
+                ):
+                    dates_found = sum(item.upload_date is not None for item in videos[:number])
+                    on_log(
+                        LEVEL_INFO,
+                        "EXACT_DATE_PROGRESS",
+                        f"{entry.name} | metadata lookups={number}/{len(videos)} | "
+                        f"exact upload dates={dates_found}/{number} | requests are sequential and throttled",
+                    )
+
+                new_errors = logger.errors[error_start:]
+                if new_errors:
+                    failed_video_ids.append(video.video_id)
+                if any(classify_error(message)[0] == "RATE_LIMIT" for message in new_errors):
+                    failed_video_ids.extend(item.video_id for item in videos[number - 1:])
+                    break
+    except DownloadCancelled as exc:
+        failed_video_ids.extend(item.video_id for item in videos[attempted:])
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+        else:
+            synthetic_errors.append(str(exc))
+    except Exception as exc:  # expected network/extractor failures are reported in the result
+        failed_video_ids.extend(item.video_id for item in videos[attempted:])
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+        else:
+            synthetic_errors.append(str(exc))
+
+    failed_video_ids = list(dict.fromkeys(failed_video_ids))
+    errors = [*logger.errors, *synthetic_errors]
+    verified = not cancelled and attempted == len(videos) and not failed_video_ids and not synthetic_errors and not logger.errors
+    if not errors:
+        return {"verified": verified, "attempted": attempted, "errors": [], "failed_video_ids": failed_video_ids, "cancelled": cancelled}
+    first_error = errors[0]
+    code, friendly = classify_error(first_error)
+    if synthetic_errors and not logger.errors:
+        code = "METADATA_LOOKUP_FAILED"
+        friendly = f"Exact video metadata could not be verified for {len(synthetic_errors)} video(s)."
+    return {
+        "verified": verified,
+        "attempted": attempted,
+        "errors": errors,
+        "failed_video_ids": failed_video_ids,
+        "error_count": len(errors),
+        "error_code": code,
+        "error_message": friendly,
+        "cancelled": cancelled,
+    }
 
 
 def scan_channel(
@@ -854,9 +1152,10 @@ def scan_channel(
     """
     Scan one channel and return its :class:`ChannelResult`.
 
-    Only flat playlist metadata is fetched (one request per channel).
-    The function never raises for expected problems — failures are
-    reported through the result's ``status``/``error_code`` fields.
+    Read the channel's newest entries flat, then query full metadata for
+    every returned video to obtain exact upload dates. The ``download=False``
+    flag prevents media downloads; requests are sequential and throttled.
+    Expected failures are reported in the result instead of being raised.
     """
     result = ChannelResult(entry=entry)
 
@@ -880,17 +1179,15 @@ def scan_channel(
     ydl_opts: dict = {
         "quiet": True,
         "no_warnings": False,
-        "extract_flat": True,
+        "extract_flat": "in_playlist",
         "playlist_end": video_limit,
         "ignoreerrors": True,
         "skip_download": True,
         "socket_timeout": 30,
-        "retries": 3,
-        "extractor_retries": 3,
+        "retries": 5,
+        "extractor_retries": 5,
+        "sleep_interval_requests": REQUEST_SLEEP_INTERVAL_SECONDS,
         "logger": logger,
-        # Flat entries only carry a timestamp when approximate dates are
-        # enabled; without this every upload date would be Unknown.
-        "extractor_args": {"youtubetab": {"approximate_date": ["true"]}},
         "js_runtimes": detect_js_runtimes(),
     }
     if cookies_from_browser is not None:
@@ -954,9 +1251,14 @@ def scan_channel(
         video = _entry_to_video(raw)
         if video is None or video.video_id in seen_ids:
             continue
+        # A channel-list timestamp may be a relative-age estimate; exact dates
+        # are filled only by the direct video metadata lookup below.
+        video.upload_date = None
         seen_ids.add(video.video_id)
         videos.append(video)
-    result.videos = _sort_videos_newest_first(videos)[:video_limit]
+        if len(videos) >= video_limit:
+            break
+    result.videos = videos
 
     if not result.videos:
         raw = logger.errors[0] if logger.errors else "No videos found on the channel."
@@ -966,6 +1268,21 @@ def scan_channel(
         result.error_code = code
         result.error_message = friendly
         result.notes.append(f"Raw error: {raw[:300]}")
+        return result
+
+    metadata = _fetch_exact_video_metadata(
+        entry,
+        result.videos,
+        cookies_from_browser=cookies_from_browser,
+        cancel_event=cancel_event,
+        on_log=on_log,
+    )
+    result.exact_dates_verified = bool(metadata.get("verified"))
+    result.failed_video_ids = [str(video_id) for video_id in metadata.get("failed_video_ids", [])]
+    result.videos = _sort_videos_newest_first(result.videos)
+    if metadata.get("cancelled"):
+        result.status = STATUS_CANCELLED
+        result.error_message = "Scan cancelled while retrieving exact video metadata."
         return result
 
     undated = sum(1 for v in result.videos if v.upload_date is None)
@@ -982,24 +1299,30 @@ def scan_channel(
             )
     if undated:
         result.notes.append(
-            f"{undated} video(s) have no upload date in flat metadata "
+            f"{undated} video(s) have no exact upload date in per-video metadata "
             "(shown as Unknown)."
         )
     if without_duration:
         result.notes.append(
-            f"{without_duration} video(s) have no duration in flat metadata "
+            f"{without_duration} video(s) have no duration in metadata "
             "(shown as Unknown)."
         )
 
-    if logger.errors:
-        first = logger.errors[0]
-        code, friendly = classify_error(first)
+    metadata_errors = int(metadata.get("error_count", 0))
+    if logger.errors or metadata_errors:
         result.status = STATUS_PARTIAL
-        result.error_count = len(logger.errors)
+        result.error_count = len(logger.errors) + metadata_errors
+        if logger.errors:
+            first = logger.errors[0]
+            code, friendly = classify_error(first)
+        else:
+            first = str(metadata.get("error_message") or "Exact video metadata lookup failed.")
+            code = str(metadata.get("error_code") or "METADATA_LOOKUP_FAILED")
+            friendly = first
         result.error_code = code
         result.error_message = friendly
         result.notes.append(
-            f"Partial data: {len(logger.errors)} extraction error(s); "
+            f"Partial data: {result.error_count} metadata extraction error(s); "
             f"first: {first[:200]}"
         )
     elif undated or without_duration:
@@ -1033,6 +1356,8 @@ def scan_all_channels(
     completed = dict(resume_results or {})
     if checkpoint_path is not None and resume_results is None:
         completed.update(load_scan_checkpoint(checkpoint_path, entries))
+    elif checkpoint_path is not None and completed:
+        save_scan_checkpoint(checkpoint_path, completed)
     results: list[ChannelResult] = []
     total = len(entries)
     videos_found = sum(
@@ -1049,11 +1374,93 @@ def scan_all_channels(
             previous.status == STATUS_OK or
             (previous.status == STATUS_PARTIAL and not previous.error_code)
         )
+        if previous is not None and previous.failed_video_ids:
+            failed_ids = set(previous.failed_video_ids)
+            retry_videos = [video for video in previous.videos if video.video_id in failed_ids]
+            if retry_videos and {video.video_id for video in retry_videos} == failed_ids:
+                if on_log is not None:
+                    on_log(
+                        LEVEL_INFO,
+                        "RETRY_FAILED_VIDEOS",
+                        f"Channel {index}/{total} | retrying {len(retry_videos)} failed video metadata lookup(s), not the channel listing",
+                    )
+                metadata = _fetch_exact_video_metadata(
+                    entry,
+                    retry_videos,
+                    cookies_from_browser=cookies_from_browser,
+                    cancel_event=cancel_event,
+                    on_log=on_log,
+                )
+                previous.failed_video_ids = [str(video_id) for video_id in metadata.get("failed_video_ids", [])]
+                previous.exact_dates_verified = bool(metadata.get("verified"))
+                previous.error_count = int(metadata.get("error_count", 0))
+                if metadata.get("cancelled"):
+                    previous.status = STATUS_CANCELLED
+                    previous.error_message = "Scan cancelled while retrying failed video metadata."
+                    cancelled = True
+                elif metadata.get("errors"):
+                    previous.status = STATUS_PARTIAL
+                    previous.error_code = str(metadata.get("error_code") or "METADATA_LOOKUP_FAILED")
+                    previous.error_message = str(metadata.get("error_message") or "Exact metadata lookup failed.")
+                else:
+                    previous.error_code = ""
+                    previous.error_message = ""
+                    previous.status = (
+                        STATUS_PARTIAL
+                        if any(video.upload_date is None or video.duration_seconds is None for video in previous.videos)
+                        else STATUS_OK
+                    )
+                results.append(previous)
+                completed[zero_index] = previous
+                if previous.status != STATUS_CANCELLED and checkpoint_path is not None:
+                    save_scan_checkpoint(checkpoint_path, completed)
+                done_count += 1
+                if on_result is not None:
+                    on_result(index, previous)
+                if on_progress is not None:
+                    on_progress(done_count, total, entry.name, videos_found)
+                continue
         if previous_is_complete:
-            results.append(previous)
-            done_count += 1
-            if on_log is not None:
-                on_log(LEVEL_INFO, "RESUME_SKIP", f"Channel {index}/{total} | {entry.name} | restored from previous scan")
+            if previous.exact_dates_verified or not previous.videos:
+                results.append(previous)
+                done_count += 1
+                if on_log is not None:
+                    on_log(LEVEL_INFO, "RESUME_SKIP", f"Channel {index}/{total} | {entry.name} | restored exact metadata")
+            else:
+                if on_log is not None:
+                    on_log(LEVEL_INFO, "EXACT_DATE_REFRESH", f"Channel {index}/{total} | verifying dates from previous report")
+                metadata = _fetch_exact_video_metadata(
+                    entry,
+                    previous.videos,
+                    cookies_from_browser=cookies_from_browser,
+                    cancel_event=cancel_event,
+                    on_log=on_log,
+                )
+                previous.exact_dates_verified = bool(metadata.get("verified"))
+                previous.failed_video_ids = [str(video_id) for video_id in metadata.get("failed_video_ids", [])]
+                previous.error_count = int(metadata.get("error_count", 0))
+                if metadata.get("cancelled"):
+                    previous.status = STATUS_CANCELLED
+                    previous.error_message = "Scan cancelled while verifying exact upload dates."
+                    cancelled = True
+                elif metadata.get("errors"):
+                    previous.status = STATUS_PARTIAL
+                    previous.error_code = str(metadata.get("error_code") or "METADATA_LOOKUP_FAILED")
+                    previous.error_message = str(metadata.get("error_message") or "Exact metadata lookup failed.")
+                    previous.notes.append(previous.error_message)
+                else:
+                    previous.error_code = ""
+                    previous.error_message = ""
+                    previous.status = (
+                        STATUS_PARTIAL
+                        if any(video.upload_date is None or video.duration_seconds is None for video in previous.videos)
+                        else STATUS_OK
+                    )
+                results.append(previous)
+                completed[zero_index] = previous
+                if previous.status != STATUS_CANCELLED and checkpoint_path is not None:
+                    save_scan_checkpoint(checkpoint_path, completed)
+                done_count += 1
             if on_result is not None:
                 on_result(index, previous)
             if on_progress is not None:
@@ -1347,6 +1754,8 @@ def write_channel_summaries(
     lines.append("# YouTube Channel Summaries")
     lines.append("")
     lines.append(f"- Generated: {_generated_stamp()}")
+    lines.append("- Upload date source: Exact per-video metadata; relative-age approximations disabled")
+    lines.append("- Upload date timezone: UTC")
     if source_name:
         lines.append(f"- Source file: {escape_md(source_name)}")
     lines.append(f"- Channels in list: {len(results)}")
@@ -1405,6 +1814,7 @@ def write_channel_summaries(
         lines.append(f"- Category: {result.entry.category}")
         lines.append(f"- Interest Rate: {result.entry.interest_rate}")
         lines.append(f"- Status: {result.status}")
+        lines.append(f"- Scan errors: {result.error_count}")
         if result.error_code:
             lines.append(f"- Error code: {result.error_code}")
         if result.error_message:
@@ -1471,6 +1881,8 @@ def write_all_videos(
     lines.append("# All Videos")
     lines.append("")
     lines.append(f"- Generated: {_generated_stamp()}")
+    lines.append("- Upload date source: Exact per-video metadata; relative-age approximations disabled")
+    lines.append("- Upload date timezone: UTC")
     lines.append(f"- Total videos: {total_videos:,} across {channels_with_videos} channel(s)")
     lines.append(f"- Videos with Unknown upload date: {unknown_dates:,}")
     lines.append(f"- Videos with Unknown duration: {unknown_durations:,}")
@@ -1538,6 +1950,7 @@ __all__ = [
     "save_scan_checkpoint",
     "load_scan_checkpoint",
     "clear_scan_checkpoint",
+    "load_previous_reports",
     "assign_weights",
     "compute_weighted_stats",
     "format_duration",

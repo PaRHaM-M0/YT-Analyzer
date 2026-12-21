@@ -94,6 +94,7 @@ class AnalyzerApp(QMainWindow):
         self.error_count = 0
         self.close_when_done = False
         self.selected_checkpoint_path: Path | None = None
+        self.selected_report_path: Path | None = None
         self._build_ui()
         self._set_idle_state()
         self.poll_timer = QTimer(self)
@@ -249,8 +250,17 @@ class AnalyzerApp(QMainWindow):
         self.checkpoint_label.setWordWrap(True)
         self.checkpoint_label.setStyleSheet(f"color: {DIM}; font-size: 8.5pt;")
         options_layout.addWidget(self.checkpoint_label)
+        self.report_button = QPushButton("Load previous reports…")
+        self.report_button.setObjectName("ToolButton")
+        self.report_button.clicked.connect(self._choose_previous_reports)
+        options_layout.addWidget(self.report_button)
+        self.report_label = QLabel("No previous report pair selected")
+        self.report_label.setWordWrap(True)
+        self.report_label.setStyleSheet(f"color: {DIM}; font-size: 8.5pt;")
+        options_layout.addWidget(self.report_label)
         self.resume_check.toggled.connect(self.checkpoint_button.setEnabled)
         self.resume_check.toggled.connect(self.auto_checkpoint_button.setEnabled)
+        self.resume_check.toggled.connect(self.report_button.setEnabled)
         self.diagnostics_button = QPushButton("Diagnostics")
         self.diagnostics_button.setObjectName("ToolButton")
         self.diagnostics_button.clicked.connect(self._run_diagnostics)
@@ -269,6 +279,11 @@ class AnalyzerApp(QMainWindow):
         actions.addWidget(self.start_button, 1)
         actions.addWidget(self.cancel_button)
         left.addLayout(actions)
+        self.retry_button = QPushButton("Retry failed items only")
+        self.retry_button.setObjectName("ToolButton")
+        self.retry_button.setToolTip("Use a saved checkpoint or previous report pair; do not start a fresh scan if no previous results exist.")
+        self.retry_button.clicked.connect(self._retry_failed_only)
+        left.addWidget(self.retry_button)
 
         progress_card = QGroupBox("Progress")
         progress_card.setObjectName("Card")
@@ -354,7 +369,12 @@ class AnalyzerApp(QMainWindow):
     def _set_idle_state(self) -> None:
         self.scanning = False
         self.start_button.setEnabled(True)
+        self.retry_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
+        self.resume_check.setEnabled(True)
+        self.checkpoint_button.setEnabled(self.resume_check.isChecked())
+        self.auto_checkpoint_button.setEnabled(self.resume_check.isChecked())
+        self.report_button.setEnabled(self.resume_check.isChecked())
         self.app_badge.setText("READY")
         self.app_badge.setStyleSheet(
             f"color: {GREEN}; background: #eaf7ee; border: 1px solid #c8e6d0; "
@@ -367,7 +387,12 @@ class AnalyzerApp(QMainWindow):
     def _set_scanning_state(self) -> None:
         self.scanning = True
         self.start_button.setEnabled(False)
+        self.retry_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
+        self.checkpoint_button.setEnabled(False)
+        self.auto_checkpoint_button.setEnabled(False)
+        self.report_button.setEnabled(False)
+        self.resume_check.setEnabled(False)
         self.app_badge.setText("SCANNING")
         self.app_badge.setStyleSheet(
             f"color: {BLUE}; background: #eaf3ff; border: 1px solid #c6defc; "
@@ -497,7 +522,23 @@ class AnalyzerApp(QMainWindow):
 
     def _clear_checkpoint_selection(self) -> None:
         self.selected_checkpoint_path = None
+        self.selected_report_path = None
         self.checkpoint_label.setText("Automatic match: current channel list and reports folder")
+        self.report_label.setText("No previous report pair selected")
+
+    def _choose_previous_reports(self) -> None:
+        start_dir = self.selected_report_path.parent if self.selected_report_path else self.output_label.text()
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Load previous Markdown reports",
+            start_dir,
+            "Previous scan reports (channel_summaries.md all_videos.md)",
+        )
+        if selected:
+            self.selected_report_path = Path(selected)
+            self.selected_checkpoint_path = None
+            self.checkpoint_label.setText("Automatic checkpoint selection")
+            self.report_label.setText(f"Selected report: {self.selected_report_path.name} (both reports required)")
 
     def _choose_checkpoint(self) -> None:
         start_dir = (
@@ -513,9 +554,17 @@ class AnalyzerApp(QMainWindow):
         )
         if selected:
             self.selected_checkpoint_path = Path(selected)
+            self.selected_report_path = None
+            self.report_label.setText("No previous report pair selected")
             self.checkpoint_label.setText(f"Selected state: {self.selected_checkpoint_path.name}")
 
-    def _start_scan(self) -> None:
+    def _retry_failed_only(self) -> None:
+        if self.scanning:
+            return
+        self.resume_check.setChecked(True)
+        self._start_scan(retry_only=True)
+
+    def _start_scan(self, retry_only: bool = False) -> None:
         if self.scanning:
             return
         file_path = self.file_label.text()
@@ -551,6 +600,50 @@ class AnalyzerApp(QMainWindow):
                 )
                 return
             checkpoint_path = self.selected_checkpoint_path
+        report_path = self.selected_report_path if self.resume_check.isChecked() else None
+        if (
+            not retry_only
+            and self.resume_check.isChecked()
+            and report_path is None
+            and self.selected_checkpoint_path is None
+            and not (checkpoint_path and Path(checkpoint_path).is_file())
+            and (out_path / "channel_summaries.md").is_file()
+            and (out_path / "all_videos.md").is_file()
+        ):
+            choice = QMessageBox.question(
+                self,
+                "Previous reports found",
+                "A previous report pair exists in this folder. Load it and resume completed results instead of overwriting it with a fresh scan?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            if choice == QMessageBox.StandardButton.Cancel:
+                return
+            if choice == QMessageBox.StandardButton.Yes:
+                report_path = out_path / "channel_summaries.md"
+        if retry_only and report_path is None and not (checkpoint_path and Path(checkpoint_path).is_file()):
+            automatic_report = out_path / "channel_summaries.md"
+            automatic_videos = out_path / "all_videos.md"
+            if automatic_report.is_file() and automatic_videos.is_file():
+                report_path = automatic_report
+            else:
+                QMessageBox.information(
+                    self,
+                    "No previous scan to retry",
+                    "No matching checkpoint or report pair was found. Select previous reports or run Start scan first.",
+                )
+                return
+        if report_path is not None:
+            companion = report_path.parent / (
+                "all_videos.md" if report_path.name.lower() == "channel_summaries.md" else "channel_summaries.md"
+            )
+            if report_path.name.lower() not in {"channel_summaries.md", "all_videos.md"} or not report_path.is_file() or not companion.is_file():
+                QMessageBox.warning(
+                    self,
+                    "Previous reports incomplete",
+                    "Select either report from a folder containing both channel_summaries.md and all_videos.md.",
+                )
+                return
         self.cancel_event = threading.Event()
         self.session_id = uuid.uuid4().hex[:10].upper()
         self.total_videos_found = 0
@@ -559,7 +652,6 @@ class AnalyzerApp(QMainWindow):
         self.unknown_date_count = 0
         self.unknown_duration_count = 0
         self.scan_started_at = time.monotonic()
-        checkpoint_path = core.scan_checkpoint_path(file_path, out_path, self.entries) if self.resume_check.isChecked() else None
         self.progress_bar.setValue(0)
         self.summary_path_label.setText("channel_summaries.md · Not generated yet")
         self.videos_path_label.setText("all_videos.md · Not generated yet")
@@ -570,11 +662,19 @@ class AnalyzerApp(QMainWindow):
         self._log(
             core.LEVEL_INFO,
             "SESSION_START",
-            f"run_id={self.session_id} | channels={len(self.entries)} | "
+            f"run_id={self.session_id} | mode={'retry-failed-only' if retry_only else 'scan-or-resume'} | "
+            f"channels={len(self.entries)} | "
             f"input={self.source_name} | output={output_dir} | "
-            f"resume_checkpoint={checkpoint_path or 'disabled'}",
+            f"resume_checkpoint={checkpoint_path or 'disabled'} | "
+            f"previous_reports={report_path or 'automatic'}",
         )
-        if checkpoint_path is not None:
+        if report_path is not None:
+            self._log(
+                core.LEVEL_INFO,
+                "RESUME_STATE",
+                "The selected previous Markdown report pair will be imported; old dates without exact-source metadata will be verified again.",
+            )
+        elif checkpoint_path is not None:
             checkpoint_exists = Path(checkpoint_path).exists()
             self._log(
                 core.LEVEL_INFO,
@@ -602,19 +702,20 @@ class AnalyzerApp(QMainWindow):
             core.LEVEL_INFO,
             "SCAN_OPTIONS",
             f"max_videos_per_channel={core.MAX_VIDEOS_PER_CHANNEL} | "
-            f"flat_metadata_only=True | video_downloads=False | "
-            f"per_video_detail_requests=False | cookies_browser={browser_name or 'none'} | "
+            f"channel_list_flat=True | exact_date_per_video=True | "
+            f"video_downloads=False | request_sleep_seconds={core.REQUEST_SLEEP_INTERVAL_SECONDS} | "
+            f"cookies_browser={browser_name or 'none'} | "
             f"detailed_video_log={verbose}",
         )
         self.worker = threading.Thread(
             target=self._scan_worker,
-            args=(list(self.entries), str(out_path), cookies, verbose, self.source_name, checkpoint_path),
+            args=(list(self.entries), str(out_path), cookies, verbose, self.source_name, checkpoint_path, report_path),
             daemon=True,
             name="scan-worker",
         )
         self.worker.start()
 
-    def _scan_worker(self, entries, output_dir, cookies, verbose, source_name, checkpoint_path) -> None:
+    def _scan_worker(self, entries, output_dir, cookies, verbose, source_name, checkpoint_path, report_path) -> None:
         cancel = self.cancel_event
         def on_log(level, code, message):
             self.events.put(("log", (level, code, message)))
@@ -623,10 +724,29 @@ class AnalyzerApp(QMainWindow):
         def on_progress(done, total, name, videos):
             self.events.put(("progress", (done, total, name, videos)))
         try:
+            resume_results = None
+            if report_path is not None:
+                resume_results = core.load_previous_reports(report_path, entries)
+                completed_count = sum(
+                    result.status in (core.STATUS_OK, core.STATUS_PARTIAL) and not result.error_code
+                    for result in resume_results.values()
+                )
+                date_refresh_count = sum(
+                    bool(result.videos) and not result.exact_dates_verified
+                    for result in resume_results.values()
+                )
+                on_log(
+                    core.LEVEL_INFO,
+                    "PREVIOUS_REPORTS_LOADED",
+                    f"Imported {len(resume_results)}/{len(entries)} channel(s); "
+                    f"{completed_count} appear complete; {date_refresh_count} channel(s) need exact-date verification; "
+                    f"failed or unmatched channels will be scanned again.",
+                )
             results = core.scan_all_channels(
                 entries, cookies_from_browser=cookies, verbose=verbose,
                 cancel_event=cancel, on_log=on_log, on_progress=on_progress,
                 on_result=on_result, checkpoint_path=checkpoint_path,
+                resume_results=resume_results,
             )
             summaries = core.write_channel_summaries(results, output_dir, source_name=source_name)
             videos = core.write_all_videos(results, output_dir)
@@ -699,6 +819,10 @@ class AnalyzerApp(QMainWindow):
         self.error_count = total_errors
         self.summary_path_label.setText(f"channel_summaries.md · {payload['summaries']}")
         self.videos_path_label.setText(f"all_videos.md · {payload['videos']}")
+        self.selected_report_path = None
+        self.selected_checkpoint_path = None
+        self.report_label.setText("No previous report pair selected")
+        self.checkpoint_label.setText("Automatic match: current channel list and reports folder")
         self._set_idle_state()
         self.channels_completed = sum(
             result.status != core.STATUS_SKIPPED for result in results

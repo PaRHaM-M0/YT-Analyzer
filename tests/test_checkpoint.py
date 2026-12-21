@@ -27,6 +27,7 @@ class TestCheckpoint(unittest.TestCase):
             entry=entry,
             videos=[core.VideoInfo("video-id", "Title", "https://youtu.be/video-id", date(2025, 2, 3), 90)],
             status=status,
+            exact_dates_verified=(status != core.STATUS_ERROR),
             channel_title="Fixture",
         )
 
@@ -98,6 +99,60 @@ class TestCheckpoint(unittest.TestCase):
                 results = core.scan_all_channels(self.entries[:1], checkpoint_path=checkpoint)
         self.assertEqual(calls, ["Channel 0"])
         self.assertEqual(results[0].status, core.STATUS_OK)
+
+    def test_retry_only_rechecks_failed_video_metadata_not_channel_listing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            checkpoint = Path(temp) / "retry-video.json"
+            previous = self._result(self.entries[0], core.STATUS_PARTIAL)
+            previous.error_code = "RATE_LIMIT"
+            previous.failed_video_ids = ["video-id"]
+            core.save_scan_checkpoint(checkpoint, {0: previous})
+            refreshed = []
+
+            def fake_refresh(entry, videos, **kwargs):
+                refreshed.extend(video.video_id for video in videos)
+                videos[0].upload_date = date(2025, 3, 4)
+                return {"verified": True, "attempted": len(videos), "errors": [], "failed_video_ids": [], "cancelled": False}
+
+            with patch.object(core, "_fetch_exact_video_metadata", side_effect=fake_refresh), \
+                 patch.object(core, "scan_channel") as full_scan:
+                results = core.scan_all_channels(self.entries[:1], checkpoint_path=checkpoint)
+        self.assertEqual(refreshed, ["video-id"])
+        full_scan.assert_not_called()
+        self.assertEqual(results[0].status, core.STATUS_OK)
+        self.assertEqual(results[0].failed_video_ids, [])
+
+    def test_previous_report_import_discards_legacy_approximate_dates(self):
+        result = self._result(self.entries[0])
+        result.videos.append(core.VideoInfo("video-2", "Second", "https://youtu.be/video-2", date(2025, 2, 4), 120))
+        with tempfile.TemporaryDirectory() as temp:
+            summary_path = core.write_channel_summaries([result], temp)
+            videos_path = core.write_all_videos([result], temp)
+            summary_path.write_text(
+                summary_path.read_text(encoding="utf-8").replace(
+                    "- Upload date source: Exact per-video metadata; relative-age approximations disabled\n", ""
+                ), encoding="utf-8",
+            )
+            videos_path.write_text(
+                videos_path.read_text(encoding="utf-8").replace(
+                    "- Upload date source: Exact per-video metadata; relative-age approximations disabled\n", ""
+                ), encoding="utf-8",
+            )
+            imported = core.load_previous_reports(summary_path, self.entries)
+        self.assertIn(0, imported)
+        self.assertFalse(imported[0].exact_dates_verified)
+        self.assertEqual(len(imported[0].videos), 2)
+        self.assertIsNone(imported[0].videos[0].upload_date)
+        self.assertEqual(imported[0].videos[0].duration_seconds, 90)
+
+    def test_previous_exact_report_import_keeps_verified_dates(self):
+        result = self._result(self.entries[0])
+        with tempfile.TemporaryDirectory() as temp:
+            summary_path = core.write_channel_summaries([result], temp)
+            core.write_all_videos([result], temp)
+            imported = core.load_previous_reports(summary_path, self.entries)
+        self.assertTrue(imported[0].exact_dates_verified)
+        self.assertEqual(imported[0].videos[0].upload_date, date(2025, 2, 3))
 
     def test_reports_count_unknown_dates_and_durations(self):
         result = core.ChannelResult(

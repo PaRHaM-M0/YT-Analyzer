@@ -5,7 +5,7 @@ A Windows desktop app that reads your Markdown channel list, checks up to the 10
 - `channel_summaries.md` — channel metadata, scan status, weighted duration and publishing estimates.
 - `all_videos.md` — collected video dates, durations, titles and links grouped by channel.
 
-The app uses `yt-dlp` to read playlist metadata only. It does not download video or audio files, does not use a paid API, and deliberately avoids separate detail requests for each video.
+The app uses `yt-dlp` to read channel listings and then makes sequential, throttled metadata requests for each video so the upload date comes from full video metadata rather than a relative-age estimate. It does not download video or audio files and does not use a paid API. Exact dates take priority over scan speed.
 
 ## Windows quick start
 
@@ -35,15 +35,15 @@ The detected unique channel count is shown before a scan starts. The provided pr
 
 ## Scan behavior and analysis
 
-- At most 100 newest videos are requested per channel using flat playlist metadata.
+- At most 100 newest videos are identified from the channel listing. Each video is then checked through yt-dlp's full metadata extractor; relative-age dates are not accepted as exact upload dates. Video/audio media is never downloaded. Requests are sequential with a 1-second yt-dlp request delay to reduce rate-limit risk. This can take a long time for large channel lists, by design.
 - The weighted recency groups are 15 newest × 4, next 30 × 3, next 30 × 2, and oldest 25 × 1.
 - Weighted average duration and publishing interval use the recency weights; weekday frequencies are also weighted.
 - Missing dates or durations are shown as `Unknown`. Sparse data is identified as insufficient or low-confidence instead of being overstated.
-- Login/bot checks, rate limits, network problems, cookie problems, and unavailable channels receive stable error codes and actionable messages. The app does not make repeated per-video detail requests when YouTube blocks a scan.
+- Login/bot checks, rate limits, network problems, cookie problems, and unavailable channels receive stable error codes and actionable messages. On a rate-limit response, the current channel's remaining metadata lookups stop; a later retry can continue only the failed video lookups.
 - The desktop uses a compact two-column layout with a large, scrollable activity log. **Copy log** copies the complete log (including entries beyond the visible area); **Clear** resets it.
 - Progress, elapsed time, channel counts, video totals, scan errors, and Unknown date/duration totals are shown live. Both Markdown reports include aggregate Unknown counts and scan-error totals. Logs use blue for information, yellow for warnings, red for errors and green for success, with timestamps, severity, error code and session ID. Each channel records its URL, status, retrieved count, date/duration coverage, error count and elapsed time.
-- **Resume completed channels from previous scan** is enabled by default. A checkpoint is matched to the exact channel-list contents and reports folder, and stored atomically in the user's application data folder (not in the reports or code ZIP). When the same input and output folder are used again, completed channels are reused, channels with errors are retried, and unfinished channels are scanned. **Choose previous scan state…** lets you select a saved checkpoint explicitly; it is accepted only when its identity matches the current channel-list contents and reports folder. **Auto** returns to automatic matching. Turn resume off to start without prior state. A complete error-free run clears its checkpoint automatically.
-- Enable **Detailed video-level log** to include every returned video's ID, date, duration and title. This is flat metadata already returned by the channel scan, not an extra request. The **Cancel** button (or Esc) stops work cooperatively and still writes partial reports.
+- **Resume completed channels from previous scan** is enabled by default. A checkpoint is matched to the exact channel-list contents and reports folder, and stored atomically in the user's application data folder (not in the reports or code ZIP). Use **Load previous reports…** to select either Markdown report from a previous report pair; completed channels are restored, failed channels are retried, and unmatched channels are scanned. **Retry failed items only** uses the matching checkpoint or report pair and does not fall back to a fresh scan; failed video lookups are retried without rescanning their channel listing. Legacy reports without an exact-date marker have their saved dates discarded and video metadata rechecked before use. **Choose previous scan state…** selects an app checkpoint explicitly; **Auto** returns to automatic matching. Turn resume off to start without prior state. A complete error-free run clears its checkpoint automatically.
+- Enable **Detailed video-level log** to include every returned video's ID, verified date, duration and title. The **Cancel** button (or Esc) stops work cooperatively and still writes partial reports.
 - Optional browser cookies are available for Chrome, Edge, Firefox, Brave, Opera and Vivaldi. Close the selected browser before scanning so its cookie database can be read.
 - Supported Node.js, Deno, Bun and QuickJS runtimes are checked against yt-dlp's own version support, then detected runtimes are explicitly configured for scans. If none is available, the app warns that some YouTube extraction may be limited.
 

@@ -68,6 +68,12 @@ class TestClassifyError(unittest.TestCase):
         self.assertEqual(code, "UNKNOWN_ERROR")
         self.assertEqual(friendly, "Something completely unexpected")
 
+    def test_terminal_color_codes_are_removed_from_error_text(self):
+        code, friendly = core.classify_error("\x1b[0;31mERROR:\x1b[0m HTTP Error 404: Not Found")
+        self.assertEqual(code, "UNKNOWN_ERROR")
+        self.assertNotIn("\x1b", friendly)
+        self.assertIn("HTTP Error 404", friendly)
+
     def test_empty_message(self):
         code, friendly = core.classify_error("")
         self.assertEqual(code, "UNKNOWN_ERROR")
