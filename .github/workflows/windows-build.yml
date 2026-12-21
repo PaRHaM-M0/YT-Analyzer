@@ -75,7 +75,7 @@ jobs:
           $root = "staging-api/YouTubeChannelAnalyzer-DataAPI"
           New-Item -ItemType Directory -Force -Path "$root/src", "$root/docs", "$root/tests" | Out-Null
           Copy-Item README-API.md, SECURITY-API.md, requirements-api.txt, run_api.bat $root/
-          Copy-Item src/yt_api_analyzer.py, src/youtube_api_core.py "$root/src/"
+          Copy-Item src/yt_api_analyzer.py, src/youtube_api_core.py, src/ui_theme.py "$root/src/"
           Copy-Item docs/YOUTUBE_DATA_API_KEY_GUIDE.md "$root/docs/"
           Copy-Item tests/test_youtube_api_core.py "$root/tests/"
           Compress-Archive -Path $root -DestinationPath YouTubeChannelAnalyzer-DataAPI-Windows.zip
