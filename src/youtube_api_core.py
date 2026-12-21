@@ -4,7 +4,6 @@ from __future__ import annotations
 import html
 import json
 import re
-import statistics
 import threading
 import time
 from dataclasses import dataclass, field
@@ -12,12 +11,19 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 API_ROOT = "https://youtube.googleapis.com/youtube/v3"
-MAX_VIDEOS_PER_CHANNEL = 100
+BASE_CANDIDATE_VIDEOS = 100
+MAX_CANDIDATE_VIDEOS = 180
+EXCLUDE_BELOW_SECONDS = 65
+LOW_DURATION_WEIGHT_BELOW_SECONDS = 150
+SHORT_SHARE_CUTOFF_SECONDS = 180
+LOW_DURATION_MULTIPLIER = 0.5
+MIN_REQUEST_INTERVAL_SECONDS = 0.5
 PAGE_SIZE = 50
+WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 STATUS_OK = "OK"
 STATUS_PARTIAL = "PARTIAL"
 STATUS_ERROR = "ERROR"
@@ -57,12 +63,17 @@ class VideoInfo:
     url: str
     upload_date: Optional[date] = None
     duration_seconds: Optional[int] = None
+    analysis_weight: float = 1.0
 
 
 @dataclass
 class ChannelResult:
     entry: ChannelEntry
     videos: list[VideoInfo] = field(default_factory=list)
+    channel_id: str = ""
+    candidate_count: int = 0
+    candidate_limit: int = BASE_CANDIDATE_VIDEOS
+    excluded_under_65: int = 0
     status: str = STATUS_SKIPPED
     error_code: str = ""
     error_message: str = ""
@@ -196,6 +207,97 @@ def parse_published_at(value: str) -> Optional[date]:
         return None
 
 
+def _report_duration_seconds(value: str) -> Optional[int]:
+    value = value.strip()
+    if not value or value.casefold() == "unknown":
+        return None
+    try:
+        parts = [int(part) for part in value.split(":")]
+    except ValueError:
+        return None
+    if len(parts) == 2 and parts[0] < 60:
+        return parts[0] * 60 + parts[1]
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    return None
+
+
+def _channel_match_key(url: str) -> str:
+    parsed = urlsplit(url.strip())
+    host = (parsed.hostname or "").casefold().removeprefix("www.")
+    path = parsed.path.rstrip("/").casefold()
+    for suffix in ("/videos", "/shorts", "/streams", "/playlists", "/community", "/about"):
+        if path.endswith(suffix):
+            path = path[:-len(suffix)]
+            break
+    return f"{host}{path}"
+
+
+def load_cached_videos(report_path: str | Path, entries: list[ChannelEntry]) -> dict[str, list[VideoInfo]]:
+    """Import exact date+duration rows from a matching Data API report pair.
+
+    Trust either a Data API `snippet.publishedAt` report or the legacy app's
+    exact-per-video-metadata marker in both reports. Relative-age and
+    incomplete rows are ignored. Results use the normalized channel URL.
+    """
+    videos_path = Path(report_path)
+    summary_path = videos_path.parent / "channel_summaries.md"
+    if videos_path.name.casefold() != "all_videos.md" or not videos_path.is_file() or not summary_path.is_file():
+        return {}
+    source_marker = "YouTube Data API v3 `snippet.publishedAt`"
+    videos_text = videos_path.read_text(encoding="utf-8-sig")
+    summary_text = summary_path.read_text(encoding="utf-8-sig")
+    exact_marker = "Upload date source: Exact per-video metadata"
+    trusted_source = source_marker in videos_text or (exact_marker in videos_text and exact_marker in summary_text)
+    if not trusted_source:
+        return {}
+
+    entry_keys = {_channel_match_key(entry.url): entry for entry in entries}
+    imported: dict[str, list[VideoInfo]] = {}
+    text = videos_text
+    sections = re.finditer(r"^## (.+?)\s*$([\s\S]*?)(?=^## |\Z)", text, re.MULTILINE)
+    for section in sections:
+        block = section.group(2)
+        channel = re.search(r"^Channel:\s*(https?://\S+)\s*$", block, re.MULTILINE)
+        if not channel:
+            continue
+        key = _channel_match_key(channel.group(1))
+        if key not in entry_keys:
+            continue
+        rows = imported.setdefault(key, [])
+        for line in block.splitlines():
+            if not line.startswith("|"):
+                continue
+            columns = [part.strip() for part in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+            if len(columns) < 4 or not columns[0].isdigit():
+                continue
+            raw_date, raw_duration = columns[1:3]
+            date_value = None
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
+                date_value = parse_published_at(raw_date + "T00:00:00Z")
+            duration = _report_duration_seconds(raw_duration)
+            if len(columns) >= 5:
+                title = columns[3]
+                video_url = columns[4]
+                title = title.replace(r"\|", "|").replace(r"\[", "[").replace(r"\]", "]").replace(r"\\", "\\")
+            else:
+                link = re.search(r"\[(.*)\]\((https?://[^)\s]+)\)", columns[3])
+                if not link:
+                    continue
+                title = link.group(1).replace(r"\|", "|").replace(r"\[", "[").replace(r"\]", "]").replace(r"\\", "\\")
+                video_url = link.group(2)
+            if date_value is None or duration is None or not video_url.startswith(("http://", "https://")):
+                continue
+            parsed_video_url = urlsplit(video_url)
+            video_id = parse_qs(parsed_video_url.query).get("v", [""])[0]
+            if not video_id and (parsed_video_url.hostname or "").casefold().endswith("youtu.be"):
+                video_id = parsed_video_url.path.strip("/").split("/", 1)[0]
+            if not video_id:
+                continue
+            rows.append(VideoInfo(video_id, title, video_url, date_value, duration))
+    return {key: videos for key, videos in imported.items() if videos}
+
+
 class YouTubeAPIError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
@@ -236,6 +338,7 @@ class YouTubeDataAPI:
         self.cancel_event = cancel_event
         self.quota_units = 0
         self.search_calls = 0
+        self._last_request_at = 0.0
 
     def _get(self, resource: str, params: dict, *, quota_cost: int = 1, search: bool = False) -> dict:
         if self.cancel_event is not None and self.cancel_event.is_set():
@@ -248,9 +351,20 @@ class YouTubeDataAPI:
             method="GET",
         )
         for attempt in range(4):
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                raise InterruptedError("Cancelled by user.")
+            elapsed = time.monotonic() - self._last_request_at
+            delay = MIN_REQUEST_INTERVAL_SECONDS - elapsed
+            if delay > 0:
+                if self.cancel_event is not None:
+                    if self.cancel_event.wait(delay):
+                        raise InterruptedError("Cancelled by user.")
+                else:
+                    time.sleep(delay)
             # Failed/invalid requests can consume quota too; retries are counted as separate calls.
             self.quota_units += quota_cost
             self.search_calls += int(search)
+            self._last_request_at = time.monotonic()
             try:
                 with urlopen(request, timeout=30) as response:
                     payload = json.loads(response.read().decode("utf-8"))
@@ -314,9 +428,35 @@ class YouTubeDataAPI:
             raise YouTubeAPIError("UPLOADS_PLAYLIST_MISSING", "The API did not return the channel's uploads playlist.")
         return channel
 
-    def scan_channel(self, entry: ChannelEntry, *, max_videos: int = MAX_VIDEOS_PER_CHANNEL, on_log: Optional[LogCallback] = None) -> ChannelResult:
+    @staticmethod
+    def _candidate_limit(under_180_share: float) -> int:
+        """Return the adaptive candidate window using the first 100 durations."""
+        if under_180_share < 0.30:
+            return 100
+        if under_180_share < 0.40:
+            return 120
+        if under_180_share < 0.50:
+            return 140
+        if under_180_share < 0.60:
+            return 150
+        if under_180_share < 0.70:
+            return 160
+        if under_180_share < 0.80:
+            return 170
+        return MAX_CANDIDATE_VIDEOS
+
+    @staticmethod
+    def _recency_weight(index: int) -> float:
+        if index < 15:
+            return 4.0
+        if index < 45:
+            return 3.0
+        if index < 75:
+            return 2.0
+        return 1.0
+
+    def scan_channel(self, entry: ChannelEntry, *, on_log: Optional[LogCallback] = None, cached_videos: Optional[list[VideoInfo]] = None) -> ChannelResult:
         result = ChannelResult(entry=entry)
-        limit = max(1, min(MAX_VIDEOS_PER_CHANNEL, int(max_videos)))
         if not self.api_key:
             result.status, result.error_code, result.error_message, result.error_count = STATUS_ERROR, "API_KEY_MISSING", "Enter a YouTube Data API key before scanning.", 1
             return result
@@ -324,57 +464,146 @@ class YouTubeDataAPI:
             if self.cancel_event is not None and self.cancel_event.is_set():
                 raise InterruptedError("Cancelled by user.")
             channel = self._resolve_channel(entry, on_log)
+            result.channel_id = str(channel.get("id") or "")
             result.channel_title = str(channel.get("snippet", {}).get("title") or entry.name)
             playlist_id = channel["contentDetails"]["relatedPlaylists"]["uploads"]
-            playlist_rows: list[tuple[str, str]] = []
+
+            rows: list[tuple[str, str]] = []
             seen: set[str] = set()
             page_token = ""
-            while len(playlist_rows) < limit:
-                if self.cancel_event is not None and self.cancel_event.is_set():
-                    raise InterruptedError("Cancelled while reading uploads playlist.")
-                params = {"part": "snippet,contentDetails", "playlistId": playlist_id, "maxResults": min(PAGE_SIZE, limit - len(playlist_rows))}
-                if page_token:
-                    params["pageToken"] = page_token
-                page = self._get("playlistItems", params)
-                for item in page.get("items", []):
-                    snippet = item.get("snippet", {}) if isinstance(item, dict) else {}
-                    video_id = str(snippet.get("resourceId", {}).get("videoId") or "")
-                    if video_id and video_id not in seen:
-                        seen.add(video_id)
-                        playlist_rows.append((video_id, str(snippet.get("title") or "Unknown title")))
-                        if len(playlist_rows) == limit:
-                            break
-                page_token = str(page.get("nextPageToken") or "")
-                if not page_token:
-                    break
-            if not playlist_rows:
+            playlist_exhausted = False
+            details: dict[str, dict] = {}
+            cached_by_id = {video.video_id: video for video in (cached_videos or [])}
+            requested_ids: set[str] = set()
+
+            def extend_candidates(target: int) -> None:
+                nonlocal page_token, playlist_exhausted
+                while len(rows) < target and not playlist_exhausted:
+                    if self.cancel_event is not None and self.cancel_event.is_set():
+                        raise InterruptedError("Cancelled while reading uploads playlist.")
+                    params = {
+                        "part": "snippet,contentDetails",
+                        "playlistId": playlist_id,
+                        "maxResults": min(PAGE_SIZE, target - len(rows)),
+                    }
+                    if page_token:
+                        params["pageToken"] = page_token
+                    page = self._get("playlistItems", params)
+                    for item in page.get("items", []):
+                        snippet = item.get("snippet", {}) if isinstance(item, dict) else {}
+                        video_id = str(snippet.get("resourceId", {}).get("videoId") or "")
+                        if video_id and video_id not in seen:
+                            seen.add(video_id)
+                            rows.append((video_id, str(snippet.get("title") or "Unknown title")))
+                            if len(rows) >= target:
+                                break
+                    page_token = str(page.get("nextPageToken") or "")
+                    if not page_token:
+                        playlist_exhausted = True
+
+            def fetch_new_details() -> None:
+                while True:
+                    pending = [
+                        video_id for video_id, _ in rows
+                        if video_id not in cached_by_id and video_id not in details and video_id not in requested_ids
+                    ]
+                    if not pending:
+                        return
+                    if self.cancel_event is not None and self.cancel_event.is_set():
+                        raise InterruptedError("Cancelled while retrieving video metadata.")
+                    batch = pending[:PAGE_SIZE]
+                    requested_ids.update(batch)
+                    response = self._get("videos", {"part": "snippet,contentDetails", "id": ",".join(batch)})
+                    for item in response.get("items", []):
+                        if isinstance(item, dict) and item.get("id"):
+                            details[str(item["id"])] = item
+
+            # First inspect up to 100 newest candidates, then adapt the total window
+            # from the observed share of videos shorter than 180 seconds.
+            extend_candidates(BASE_CANDIDATE_VIDEOS)
+            if not rows:
                 result.status, result.error_code, result.error_message, result.error_count = STATUS_ERROR, "NO_PUBLIC_VIDEOS", "No public uploads were returned for this channel.", 1
                 return result
-            details: dict[str, dict] = {}
-            ids = [video_id for video_id, _ in playlist_rows]
-            for offset in range(0, len(ids), PAGE_SIZE):
-                if self.cancel_event is not None and self.cancel_event.is_set():
-                    raise InterruptedError("Cancelled while retrieving video metadata.")
-                response = self._get("videos", {"part": "snippet,contentDetails", "id": ",".join(ids[offset:offset + PAGE_SIZE])})
-                for item in response.get("items", []):
-                    if isinstance(item, dict) and item.get("id"):
-                        details[str(item["id"])] = item
-            result.videos = self._videos_from_api(playlist_rows, details)
-            dated = [video for video in result.videos if video.upload_date is not None]
-            unknown = [video for video in result.videos if video.upload_date is None]
-            dated.sort(key=lambda video: video.upload_date, reverse=True)
-            result.videos = dated + unknown
-            result.failed_video_ids = [video.video_id for video in unknown]
-            if unknown:
+            fetch_new_details()
+            def duration_for(video_id: str) -> Optional[int]:
+                cached = cached_by_id.get(video_id)
+                if cached is not None:
+                    return cached.duration_seconds
+                return parse_iso_duration(str(details.get(video_id, {}).get("contentDetails", {}).get("duration") or ""))
+
+            initial_durations = [duration_for(video_id) for video_id, _ in rows[:BASE_CANDIDATE_VIDEOS]]
+            known_initial = [value for value in initial_durations if value is not None]
+            under_180 = sum(value < SHORT_SHARE_CUTOFF_SECONDS for value in known_initial)
+            under_180_share = under_180 / len(known_initial) if known_initial else 0.0
+            unknown_initial = len(initial_durations) - len(known_initial)
+            conservative_share = (under_180 + unknown_initial) / len(initial_durations) if initial_durations else 0.0
+            result.candidate_limit = self._candidate_limit(max(under_180_share, conservative_share))
+
+            def eligible_count() -> int:
+                return sum(
+                    (duration := duration_for(video_id)) is not None and duration >= EXCLUDE_BELOW_SECONDS
+                    for video_id, _ in rows
+                )
+
+            # Request more recent candidates only as needed to reach 100 qualifying
+            # videos, never exceeding the duration-share-based cap.
+            while len(rows) < result.candidate_limit and eligible_count() < BASE_CANDIDATE_VIDEOS and not playlist_exhausted:
+                extend_candidates(min(result.candidate_limit, len(rows) + 20))
+                fetch_new_details()
+
+            all_candidate_videos = self._videos_from_api(rows, details, cached_by_id)
+            result.candidate_count = len(all_candidate_videos)
+            excluded = [video for video in all_candidate_videos if video.duration_seconds is not None and video.duration_seconds < EXCLUDE_BELOW_SECONDS]
+            unknown_duration = [video for video in all_candidate_videos if video.duration_seconds is None]
+            eligible = [
+                video for video in all_candidate_videos
+                if video.duration_seconds is not None and video.duration_seconds >= EXCLUDE_BELOW_SECONDS
+            ]
+            # Use exact UTC publication dates both to select the newest eligible
+            # 100 and to assign recency weights; undated rows fall into the oldest band.
+            eligible.sort(key=lambda video: (video.upload_date is None, -(video.upload_date.toordinal() if video.upload_date else 0)))
+            eligible = eligible[:BASE_CANDIDATE_VIDEOS]
+            for index, video in enumerate(eligible):
+                recency = self._recency_weight(index)
+                length = LOW_DURATION_MULTIPLIER if video.duration_seconds < LOW_DURATION_WEIGHT_BELOW_SECONDS else 1.0
+                video.analysis_weight = recency * length
+            result.videos = eligible
+            result.excluded_under_65 = len(excluded) + len(unknown_duration)
+            result.failed_video_ids = [video.video_id for video in eligible if video.upload_date is None]
+
+            if unknown_duration:
+                result.status = STATUS_PARTIAL
+                result.error_code = "VIDEO_DURATION_MISSING"
+                result.error_message = f"Duration metadata was missing for {len(unknown_duration)} candidate(s); those items could not be classified against the 65-second threshold."
+                result.error_count = len(unknown_duration)
+            elif result.failed_video_ids:
                 result.status = STATUS_PARTIAL
                 result.error_code = "VIDEO_METADATA_MISSING"
-                result.error_message = f"The API did not return publishedAt metadata for {len(unknown)} video(s)."
-                result.error_count = len(unknown)
+                result.error_message = f"Exact publishedAt dates were missing for {len(result.failed_video_ids)} eligible video(s)."
+                result.error_count = len(result.failed_video_ids)
+            elif len(eligible) < BASE_CANDIDATE_VIDEOS:
+                result.status = STATUS_PARTIAL
+                result.error_code = "ELIGIBLE_SAMPLE_BELOW_TARGET"
+                if playlist_exhausted:
+                    result.error_message = f"The public uploads list ended after {len(result.videos)} eligible video(s); the 100-video target was not met."
+                else:
+                    result.error_message = f"Only {len(result.videos)} eligible video(s) were found within the {result.candidate_limit}-candidate limit."
+                result.error_count = 1
             else:
                 result.status = STATUS_OK
+
             if on_log:
                 level = LEVEL_SUCCESS if result.status == STATUS_OK else LEVEL_WARNING
-                on_log(level, "CHANNEL_API_COMPLETE", f"{entry.name}: {len(result.videos)} video(s), {len(dated)} with publishedAt dates.")
+                on_log(
+                    level,
+                    "CHANNEL_API_COMPLETE",
+                    f"{entry.name}: checked {result.candidate_count}/{result.candidate_limit} candidates; "
+                    f"reused exact date+duration metadata for {sum(video_id in cached_by_id for video_id, _ in rows)} row(s); "
+                    f"excluded {result.excluded_under_65} under-65s/unknown-duration item(s); "
+                    f"analyzed {len(eligible)} eligible video(s); {len(eligible) - len(result.failed_video_ids)} exact dates; "
+                    f"known under-180s share in initial sample={under_180_share:.0%}; "
+                    f"unknown durations treated conservatively as under-180s for the cap ({unknown_initial}).",
+                )
             return result
         except InterruptedError:
             result.status = STATUS_CANCELLED
@@ -390,9 +619,14 @@ class YouTubeDataAPI:
             return result
 
     @staticmethod
-    def _videos_from_api(rows: list[tuple[str, str]], details: dict[str, dict]) -> list[VideoInfo]:
+    def _videos_from_api(rows: list[tuple[str, str]], details: dict[str, dict], cached: Optional[dict[str, VideoInfo]] = None) -> list[VideoInfo]:
         videos = []
+        cached = cached or {}
         for video_id, playlist_title in rows:
+            if video_id in cached:
+                prior = cached[video_id]
+                videos.append(VideoInfo(prior.video_id, prior.title or playlist_title, prior.url, prior.upload_date, prior.duration_seconds))
+                continue
             resource = details.get(video_id, {})
             snippet = resource.get("snippet", {})
             content = resource.get("contentDetails", {})
@@ -406,7 +640,7 @@ class YouTubeDataAPI:
         return videos
 
 
-def scan_all_channels(entries: list[ChannelEntry], api_key: str, *, cancel_event: Optional[threading.Event] = None, on_log: Optional[LogCallback] = None, on_progress: Optional[ProgressCallback] = None, on_result: Optional[Callable[[int, ChannelResult], None]] = None) -> tuple[list[ChannelResult], int, int]:
+def scan_all_channels(entries: list[ChannelEntry], api_key: str, *, cancel_event: Optional[threading.Event] = None, on_log: Optional[LogCallback] = None, on_progress: Optional[ProgressCallback] = None, on_result: Optional[Callable[[int, ChannelResult], None]] = None, cached_videos: Optional[dict[str, list[VideoInfo]]] = None) -> tuple[list[ChannelResult], int, int]:
     client = YouTubeDataAPI(api_key, cancel_event=cancel_event)
     results: list[ChannelResult] = []
     stop_code = ""
@@ -419,7 +653,8 @@ def scan_all_channels(entries: list[ChannelEntry], api_key: str, *, cancel_event
         else:
             if on_log:
                 on_log(LEVEL_INFO, "CHANNEL_START", f"Channel {index}/{total}: {entry.name}")
-            result = client.scan_channel(entry, on_log=on_log)
+            seed = (cached_videos or {}).get(_channel_match_key(entry.url), [])
+            result = client.scan_channel(entry, on_log=on_log, cached_videos=seed)
             if result.error_code in {"QUOTA_EXCEEDED", "API_KEY_INVALID", "API_NOT_ENABLED", "API_KEY_RESTRICTION"}:
                 stop_code = result.error_code
                 if on_log:
@@ -436,60 +671,171 @@ def _md(value: object) -> str:
     return str(value).replace("|", "\\|").replace("\n", " ").strip()
 
 
-def _format_duration(seconds: Optional[int]) -> str:
+def _format_duration(seconds: Optional[float]) -> str:
     if seconds is None:
         return "Unknown"
-    hours, rem = divmod(seconds, 3600)
+    whole = max(0, int(round(seconds)))
+    hours, rem = divmod(whole, 3600)
     minutes, secs = divmod(rem, 60)
     return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
 
 
-def _interval(videos: list[VideoInfo]) -> str:
-    dates = sorted((video.upload_date for video in videos if video.upload_date), reverse=True)
-    gaps = [(dates[index] - dates[index + 1]).days for index in range(len(dates) - 1)]
+def _weighted_mean(values: list[tuple[float, float]]) -> Optional[float]:
+    valid = [(value, weight) for value, weight in values if weight > 0]
+    total_weight = sum(weight for _, weight in valid)
+    return sum(value * weight for value, weight in valid) / total_weight if total_weight else None
+
+
+def _weighted_quantile(values: list[tuple[float, float]], quantile: float) -> Optional[float]:
+    valid = sorted((value, weight) for value, weight in values if weight > 0)
+    total_weight = sum(weight for _, weight in valid)
+    if not valid or total_weight <= 0:
+        return None
+    target = min(1.0, max(0.0, quantile)) * total_weight
+    cumulative = 0.0
+    for value, weight in valid:
+        cumulative += weight
+        if cumulative >= target:
+            return value
+    return valid[-1][0]
+
+
+def _gap_data(videos: list[VideoInfo]) -> tuple[list[tuple[float, float]], Optional[float], Optional[float], Optional[float]]:
+    dated = sorted((video for video in videos if video.upload_date is not None), key=lambda video: video.upload_date)
+    gaps: list[tuple[float, float]] = []
+    for previous, current in zip(dated, dated[1:]):
+        gap = float((current.upload_date - previous.upload_date).days)
+        weight = (previous.analysis_weight + current.analysis_weight) / 2.0
+        gaps.append((gap, weight))
+    return gaps, _weighted_mean(gaps), _weighted_quantile(gaps, 0.25), _weighted_quantile(gaps, 0.75)
+
+
+def _cadence_label(weighted_gap_days: Optional[float]) -> str:
+    if weighted_gap_days is None:
+        return "Insufficient dated uploads"
+    if weighted_gap_days <= 0:
+        return "Multiple uploads on some UTC days"
+    per_week = 7.0 / weighted_gap_days
+    per_month = 30.44 / weighted_gap_days
+    def number(value: float) -> str:
+        return str(int(round(value))) if abs(value - round(value)) < 0.08 else f"{value:.1f}"
+    if 6.0 <= weighted_gap_days <= 8.5:
+        phrase = "About once a week"
+    elif 12.0 <= weighted_gap_days <= 16.0:
+        phrase = "About once every two weeks"
+    elif 26.0 <= weighted_gap_days <= 35.0:
+        phrase = "About once a month"
+    elif 3.0 <= weighted_gap_days <= 4.5:
+        phrase = f"About {number(per_week)} videos/week"
+    elif 8.0 <= weighted_gap_days < 12.0:
+        phrase = f"About {number(per_month)} videos/month"
+    elif per_week > 1.0:
+        phrase = f"About {number(per_week)} videos/week"
+    elif per_month >= 1.0:
+        phrase = f"About {number(per_month)} videos/month"
+    else:
+        phrase = f"About every {weighted_gap_days:.0f} days"
+    return f"{phrase} (weighted mean gap {weighted_gap_days:.1f} days)"
+
+
+def _top_weekdays(videos: list[VideoInfo]) -> str:
+    scores = [0.0] * 7
+    for video in videos:
+        if video.upload_date is not None:
+            scores[video.upload_date.weekday()] += video.analysis_weight
+    total = sum(scores)
+    if total <= 0:
+        return "Insufficient dated uploads"
+    ranked = sorted(range(7), key=lambda day: (-scores[day], day))[:2]
+    return "; ".join(f"{WEEKDAY_NAMES[day][:3]} {scores[day] / total:.0%}" for day in ranked if scores[day] > 0)
+
+
+def _weighted_duration(videos: list[VideoInfo]) -> Optional[float]:
+    return _weighted_mean([
+        (float(video.duration_seconds), video.analysis_weight)
+        for video in videos if video.duration_seconds is not None
+    ])
+
+
+def _format_gap_summary(videos: list[VideoInfo]) -> str:
+    gaps, mean_gap, q1, q3 = _gap_data(videos)
+    if mean_gap is None:
+        return "Insufficient dated uploads"
+    if q1 is None or q3 is None:
+        middle = ""
+    else:
+        middle = f"; middle 50% {q1:g}–{q3:g}d"
+    return f"Weighted mean {mean_gap:.1f}d{middle}"
+
+
+def _format_observed_range(videos: list[VideoInfo]) -> str:
+    gaps, _, _, _ = _gap_data(videos)
     if not gaps:
         return "Insufficient dates"
-    return f"{statistics.mean(gaps):.1f} days (mean of {len(gaps)} gaps)"
+    observed = [gap for gap, _ in gaps]
+    return f"{min(observed):g}–{max(observed):g} days"
+
+
+def _md(value: object) -> str:
+    return str(value).replace("|", "\\|").replace("\n", " ").replace("[", "\\[").replace("]", "\\]").strip()
+
+
+def _channel_link(result: ChannelResult) -> str:
+    channel_url = f"https://www.youtube.com/channel/{result.channel_id}" if result.channel_id else result.entry.url
+    return f"[{_md(result.channel_title or result.entry.name)}]({channel_url})"
 
 
 def write_reports(results: list[ChannelResult], output_dir: str | Path, source_name: str) -> tuple[Path, Path]:
+    """Write a table-only channel summary and a filtered video detail report."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     summary_path, videos_path = out / "channel_summaries.md", out / "all_videos.md"
-    total_videos = sum(len(result.videos) for result in results)
-    unknown_dates = sum(video.upload_date is None for result in results for video in result.videos)
-    counts = {status: sum(result.status == status for result in results) for status in (STATUS_OK, STATUS_PARTIAL, STATUS_ERROR, STATUS_CANCELLED, STATUS_SKIPPED)}
-    header = [
-        "# YouTube Channel Summaries", "", f"- Generated: {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S UTC}",
-        "- Date source: YouTube Data API v3 `snippet.publishedAt` (public publication timestamp)",
-        "- Date display: UTC calendar day", f"- Markdown source: {_md(source_name)}",
-        f"- Channels: {len(results)} · OK: {counts[STATUS_OK]} · Partial: {counts[STATUS_PARTIAL]} · Errors: {counts[STATUS_ERROR]} · Skipped/cancelled: {counts[STATUS_SKIPPED] + counts[STATUS_CANCELLED]}",
-        f"- Videos: {total_videos} · Unknown publication dates: {unknown_dates}", "",
-        "| # | Channel | Category | Interest | Videos | Dates | Average gap | Status |",
-        "|---:|---|---|---|---:|---:|---|---|",
+
+    # The summary file intentionally contains only one table: no metadata
+    # preamble, repeated channel-detail section, or trailing list.
+    summary_lines = [
+        "| # | Channel | Weighted avg duration | Latest upload (UTC) | Estimated cadence | Top upload weekdays (weighted) | Typical gap (weighted) | Observed gap range |",
+        "|---:|---|---:|---|---|---|---|---|",
     ]
     for index, result in enumerate(results, 1):
-        dated = sum(video.upload_date is not None for video in result.videos)
-        header.append(f"| {index} | {_md(result.channel_title or result.entry.name)} | {_md(result.entry.category)} | {_md(result.entry.interest_rate)} | {len(result.videos)} | {dated}/{len(result.videos)} | {_interval(result.videos)} | {result.status} |")
-    header.extend(["", "## Channel details", ""])
-    for index, result in enumerate(results, 1):
-        header.extend([f"### {index}. {_md(result.channel_title or result.entry.name)}", "", f"- URL: {result.entry.url}", f"- Status: {result.status}", f"- API errors: {result.error_count}"])
-        if result.error_code:
-            header.append(f"- Error code: `{result.error_code}`")
-        if result.error_message:
-            header.append(f"- Error: {_md(result.error_message)}")
-        header.append("")
-    summary_path.write_text("\n".join(header), encoding="utf-8")
+        duration = _format_duration(_weighted_duration(result.videos))
+        exact_dates = [video.upload_date for video in result.videos if video.upload_date is not None]
+        latest = max(exact_dates).isoformat() if exact_dates else "Unknown"
+        _, weighted_gap, _, _ = _gap_data(result.videos)
+        cadence = _cadence_label(weighted_gap)
+        if len(result.videos) < BASE_CANDIDATE_VIDEOS and result.status in {STATUS_PARTIAL, STATUS_ERROR}:
+            cadence += f" · Partial sample: {len(result.videos)}/100 eligible"
+            if result.status == STATUS_PARTIAL and result.error_code != "ELIGIBLE_SAMPLE_BELOW_TARGET":
+                cadence += "; metadata incomplete"
+            elif result.status == STATUS_ERROR:
+                cadence += f"; scan error: {result.error_code or 'unknown'}"
+        elif result.status == STATUS_PARTIAL:
+            cadence += " · Partial metadata"
+        elif result.status == STATUS_ERROR:
+            cadence += f" · Scan error: {result.error_code or 'unknown'}"
+        elif result.status == STATUS_SKIPPED:
+            cadence += " · Not scanned"
+        elif result.status == STATUS_CANCELLED:
+            cadence += " · Cancelled"
+        summary_lines.append(
+            f"| {index} | {_channel_link(result)} | {duration} | {latest} | {cadence} | "
+            f"{_top_weekdays(result.videos)} | {_format_gap_summary(result.videos)} | {_format_observed_range(result.videos)} |"
+        )
+    summary_path.write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
 
+    total_videos = sum(len(result.videos) for result in results)
+    unknown_dates = sum(video.upload_date is None for result in results for video in result.videos)
     video_lines = [
         "# All Videos", "", f"- Generated: {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S UTC}",
         "- Date source: YouTube Data API v3 `snippet.publishedAt` (public publication timestamp)",
-        "- Date display: UTC calendar day", f"- Videos: {total_videos} · Unknown publication dates: {unknown_dates}", "",
+        "- Date display: UTC calendar day", "- Videos shorter than 65 seconds are excluded; duration is only a proxy and does not identify every official YouTube Short.",
+        "- Weighting: recency weight × duration weight; newest 15 eligible videos weight 4, next 30 weight 3, next 30 weight 2, remainder weight 1; 65–under-150s duration weight is 0.5 (otherwise 1.0).",
+        f"- Videos: {total_videos} · Unknown publication dates: {unknown_dates}", "",
     ]
     for result in results:
         video_lines.extend([f"## {_md(result.channel_title or result.entry.name)}", "", f"Channel: {result.entry.url}", "", "| # | Published (UTC) | Duration | Video |", "|---:|---|---:|---|"])
         if not result.videos:
-            video_lines.append("| — | — | — | No videos returned |")
+            video_lines.append("| — | — | — | No eligible videos returned |")
         for index, video in enumerate(result.videos, 1):
             date_text = video.upload_date.isoformat() if video.upload_date else "Unknown"
             title = _md(video.title)

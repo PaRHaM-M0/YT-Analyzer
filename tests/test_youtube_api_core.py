@@ -3,7 +3,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -70,10 +70,11 @@ class TestApiScan(unittest.TestCase):
         entry = api.ChannelEntry("Fixture Channel", "https://www.youtube.com/@fixture")
         fake = FakeAPI()
         result = fake.scan_channel(entry)
-        self.assertEqual(result.status, api.STATUS_OK)
+        self.assertEqual(result.status, api.STATUS_PARTIAL)
         self.assertEqual(result.channel_title, "Fixture Channel")
-        self.assertEqual([video.upload_date for video in result.videos], [date(2025, 1, 3), date(2025, 1, 1)])
-        self.assertEqual([video.duration_seconds for video in result.videos], [120, 60])
+        self.assertEqual([video.upload_date for video in result.videos], [date(2025, 1, 3)])
+        self.assertEqual([video.duration_seconds for video in result.videos], [120])
+        self.assertEqual(result.error_code, "ELIGIBLE_SAMPLE_BELOW_TARGET")
         self.assertEqual([call[0] for call in fake.calls], ["channels", "playlistItems", "videos"])
 
     def test_missing_video_details_are_unknown_and_partial(self):
@@ -81,7 +82,7 @@ class TestApiScan(unittest.TestCase):
             def _get(self, resource, params, *, quota_cost=1, search=False):
                 self.calls.append((resource, params))
                 if resource == "videos":
-                    return {"items": [{"id": "a", "snippet": {"title": "Video A", "publishedAt": "2025-01-01T00:00:00Z"}}]}
+                    return {"items": [{"id": "a", "snippet": {"title": "Video A", "publishedAt": "2025-01-01T00:00:00Z"}, "contentDetails": {"duration": "PT2M"}}]}
                 if resource == "channels":
                     return {"items": [{"snippet": {"title": "Fixture"}, "contentDetails": {"relatedPlaylists": {"uploads": "UUfixture"}}}]}
                 return {"items": [
@@ -91,8 +92,9 @@ class TestApiScan(unittest.TestCase):
         result = PartialAPI().scan_channel(api.ChannelEntry("Fixture", "https://youtube.com/@fixture"))
         self.assertEqual(result.status, api.STATUS_PARTIAL)
         self.assertEqual(result.videos[0].upload_date, date(2025, 1, 1))
-        self.assertIsNone(next(video.upload_date for video in result.videos if video.video_id == "b"))
-        self.assertEqual(result.failed_video_ids, ["b"])
+        self.assertEqual([video.video_id for video in result.videos], ["a"])
+        self.assertEqual(result.error_code, "VIDEO_DURATION_MISSING")
+        self.assertEqual(result.failed_video_ids, [])
 
     def test_api_error_classification(self):
         error = api._parse_api_error({"error": {"message": "Quota full", "errors": [{"reason": "quotaExceeded"}]}}, 403)
@@ -107,8 +109,161 @@ class TestApiScan(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             summary, videos = api.write_reports([result], tmp, "channels.md")
-            self.assertIn("YouTube Data API v3 `snippet.publishedAt`", summary.read_text(encoding="utf-8"))
+            summary_text = summary.read_text(encoding="utf-8")
+            self.assertIn("[Fixture](https://youtube.com/@fixture)", summary_text)
+            self.assertIn("Weighted avg duration", summary_text)
+            self.assertEqual(len(summary_text.strip().splitlines()), 3)
+            self.assertNotIn("Videos analyzed", summary_text)
+            self.assertIn("YouTube Data API v3 `snippet.publishedAt`", videos.read_text(encoding="utf-8"))
             self.assertIn("2025-01-01", videos.read_text(encoding="utf-8"))
+
+    def test_cadence_labels_are_human_readable_for_fast_and_slow_channels(self):
+        self.assertEqual(api._cadence_label(7.0), "About once a week (weighted mean gap 7.0 days)")
+        self.assertEqual(api._cadence_label(14.0), "About once every two weeks (weighted mean gap 14.0 days)")
+        self.assertEqual(api._cadence_label(45.0), "About every 45 days (weighted mean gap 45.0 days)")
+
+    def test_candidate_limits_follow_short_share_bands(self):
+        cases = [
+            (0.0, 100), (0.299, 100), (0.30, 120), (0.40, 140),
+            (0.50, 150), (0.60, 160), (0.70, 170), (0.80, 180), (1.0, 180),
+        ]
+        for share, expected in cases:
+            with self.subTest(share=share):
+                self.assertEqual(api.YouTubeDataAPI._candidate_limit(share), expected)
+
+    def test_collects_100_eligible_videos_and_excludes_under_65(self):
+        class SampleAPI(FakeAPI):
+            def __init__(self):
+                super().__init__()
+                self.items = []
+                for i in range(200):
+                    self.items.append({
+                        "snippet": {"title": f"Video {i}", "resourceId": {"videoId": f"v{i}"}},
+                    })
+
+            def _get(self, resource, params, *, quota_cost=1, search=False):
+                self.calls.append((resource, dict(params)))
+                if resource == "channels":
+                    return {"items": [{"id": "UCfixture", "snippet": {"title": "Fixture"}, "contentDetails": {"relatedPlaylists": {"uploads": "UUfixture"}}}]}
+                if resource == "playlistItems":
+                    start = int(params.get("pageToken", "0"))
+                    count = int(params["maxResults"])
+                    chosen = self.items[start:start + count]
+                    next_start = start + len(chosen)
+                    response = {"items": chosen}
+                    if next_start < len(self.items):
+                        response["nextPageToken"] = str(next_start)
+                    return response
+                if resource == "videos":
+                    result = []
+                    for video_id in params["id"].split(","):
+                        i = int(video_id[1:])
+                        seconds = 50 if i < 40 else (100 if i < 70 or 100 <= i < 140 else 240)
+                        result.append({
+                            "id": video_id,
+                            "snippet": {"title": f"Video {i}", "publishedAt": (date(2026, 1, 1) - timedelta(days=i)).isoformat() + "T00:00:00Z"},
+                            "contentDetails": {"duration": f"PT{seconds}S"},
+                        })
+                    return {"items": result}
+                raise AssertionError(resource)
+
+        result = SampleAPI().scan_channel(api.ChannelEntry("Fixture", "https://youtube.com/@fixture"))
+        self.assertEqual(result.candidate_limit, 170)  # 70% of the initial 100 are under 180 seconds.
+        self.assertEqual(result.candidate_count, 140)
+        self.assertEqual(len(result.videos), 100)
+        self.assertTrue(all(video.duration_seconds >= 65 for video in result.videos))
+        self.assertEqual(result.status, api.STATUS_OK)
+        self.assertEqual(result.videos[0].analysis_weight, 2.0)  # 4x recency × 0.5 short-duration weight.
+        self.assertEqual(result.videos[-1].analysis_weight, 0.5)
+
+    def test_previous_api_report_rows_reuse_exact_dates_and_durations(self):
+        entry = api.ChannelEntry("Fixture", "https://www.youtube.com/@fixture")
+        result = api.ChannelResult(
+            entry=entry,
+            channel_id="UCfixture",
+            channel_title="Fixture",
+            videos=[api.VideoInfo("a", "A | [Title]", "https://youtube.com/watch?v=a", date(2025, 1, 1), 125)],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            _, videos_path = api.write_reports([result], tmp, "channels.md")
+            cached = api.load_cached_videos(videos_path, [entry])
+        rows = cached[api._channel_match_key(entry.url)]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0].video_id, rows[0].upload_date, rows[0].duration_seconds), ("a", date(2025, 1, 1), 125))
+        self.assertEqual(rows[0].title, "A | [Title]")
+
+    def test_duration_cutoff_is_inclusive_at_65_and_weight_changes_at_150(self):
+        class BoundaryAPI(FakeAPI):
+            def _get(self, resource, params, *, quota_cost=1, search=False):
+                self.calls.append((resource, params))
+                if resource == "channels":
+                    return {"items": [{"id": "UCfixture", "snippet": {"title": "Fixture"}, "contentDetails": {"relatedPlaylists": {"uploads": "UUfixture"}}}]}
+                if resource == "playlistItems":
+                    return {"items": [
+                        {"snippet": {"title": "64 sec", "resourceId": {"videoId": "x64"}}},
+                        {"snippet": {"title": "65 sec", "resourceId": {"videoId": "x65"}}},
+                        {"snippet": {"title": "150 sec", "resourceId": {"videoId": "x150"}}},
+                    ]}
+                if resource == "videos":
+                    return {"items": [
+                        {"id": "x64", "snippet": {"title": "64 sec", "publishedAt": "2025-01-01T00:00:00Z"}, "contentDetails": {"duration": "PT64S"}},
+                        {"id": "x65", "snippet": {"title": "65 sec", "publishedAt": "2025-01-03T00:00:00Z"}, "contentDetails": {"duration": "PT65S"}},
+                        {"id": "x150", "snippet": {"title": "150 sec", "publishedAt": "2025-01-02T00:00:00Z"}, "contentDetails": {"duration": "PT2M30S"}},
+                    ]}
+                raise AssertionError(resource)
+
+        result = BoundaryAPI().scan_channel(api.ChannelEntry("Fixture", "https://youtube.com/@fixture"))
+        self.assertEqual([video.video_id for video in result.videos], ["x65", "x150"])
+        self.assertEqual([video.analysis_weight for video in result.videos], [2.0, 4.0])
+
+    def test_legacy_app_reports_reuse_only_exact_metadata_rows(self):
+        entry = api.ChannelEntry("Fixture", "https://youtube.com/@fixture")
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "channel_summaries.md"
+            videos = Path(tmp) / "all_videos.md"
+            marker = "Upload date source: Exact per-video metadata"
+            summary.write_text(f"# Summary\n- {marker}\n", encoding="utf-8")
+            videos.write_text(
+                f"# All Videos\n- {marker}\n## Fixture\nChannel: {entry.url}\n\n"
+                "| # | Date | Duration | Title | Link |\n|---|---|---|---|---|\n"
+                "| 1 | 2025-01-03 | 2:05 | Prior video | https://www.youtube.com/watch?v=legacy123 |\n",
+                encoding="utf-8",
+            )
+            cache = api.load_cached_videos(videos, [entry])
+            videos.write_text(videos.read_text(encoding="utf-8").replace(marker, "relative age"), encoding="utf-8")
+            untrusted = api.load_cached_videos(videos, [entry])
+        imported = cache[api._channel_match_key(entry.url)]
+        self.assertEqual((imported[0].video_id, imported[0].upload_date, imported[0].duration_seconds), ("legacy123", date(2025, 1, 3), 125))
+        self.assertEqual(untrusted, {})
+
+    def test_cached_rows_skip_video_metadata_requests(self):
+        entry = api.ChannelEntry("Fixture Channel", "https://www.youtube.com/@fixture")
+        fake = FakeAPI()
+        cached = [
+            api.VideoInfo("a", "Video A", "https://youtube.com/watch?v=a", date(2025, 1, 1), 60),
+            api.VideoInfo("b", "Video B", "https://youtube.com/watch?v=b", date(2025, 1, 3), 120),
+        ]
+        result = fake.scan_channel(entry, cached_videos=cached)
+        self.assertEqual(result.status, api.STATUS_PARTIAL)
+        self.assertEqual([video.video_id for video in result.videos], ["b"])
+        self.assertNotIn("videos", [call[0] for call in fake.calls])
+
+    def test_weighted_summary_is_a_single_hyperlinked_table(self):
+        entry = api.ChannelEntry("Fixture", "https://www.youtube.com/@fixture")
+        videos = [
+            api.VideoInfo("a", "A", "https://youtube.com/watch?v=a", date(2025, 1, 1), 100, 2.0),
+            api.VideoInfo("b", "B", "https://youtube.com/watch?v=b", date(2025, 1, 8), 300, 1.0),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            summary, _ = api.write_reports([api.ChannelResult(entry=entry, videos=videos, channel_title="Fixture")], tmp, "channels.md")
+            text = summary.read_text(encoding="utf-8")
+        self.assertEqual(len(text.strip().splitlines()), 3)
+        self.assertIn("[Fixture](https://www.youtube.com/@fixture)", text)
+        self.assertNotIn("exact dates", text.lower())
+        self.assertNotIn("| Videos |", text)
+        self.assertIn("2:47", text)  # (100s × 2 + 300s × 1) / 3, rounded for display.
+        self.assertIn("Weighted mean 7.0d", text)
+
 
 
 if __name__ == "__main__":

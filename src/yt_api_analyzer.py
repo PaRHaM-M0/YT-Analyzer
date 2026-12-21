@@ -146,13 +146,14 @@ class ScanWorker(QThread):
     completed = Signal(object, int, int, str, str)
     failed = Signal(str)
 
-    def __init__(self, entries, api_key, output_dir, source_name, cancel_event):
+    def __init__(self, entries, api_key, output_dir, source_name, cancel_event, cached_videos=None):
         super().__init__()
         self.entries = entries
         self.api_key = api_key
         self.output_dir = output_dir
         self.source_name = source_name
         self.cancel_event = cancel_event
+        self.cached_videos = cached_videos or {}
 
     def run(self):
         try:
@@ -162,6 +163,7 @@ class ScanWorker(QThread):
                 cancel_event=self.cancel_event,
                 on_log=lambda level, code, message: self.log.emit(level, code, message),
                 on_progress=lambda done, total, name, videos: self.progress.emit(done, total, name, videos),
+                cached_videos=self.cached_videos,
             )
             summary_path, videos_path = api_core.write_reports(results, self.output_dir, self.source_name)
             self.completed.emit(results, quota_units, search_calls, str(summary_path), str(videos_path))
@@ -256,6 +258,16 @@ class ApiAnalyzerApp(QMainWindow):
         out_row.addWidget(self.output_input, 1)
         out_row.addWidget(self.browse_output)
         form.addRow("Reports folder", out_row)
+
+        reuse_row = QHBoxLayout()
+        self.reuse_report_input = QLineEdit()
+        self.reuse_report_input.setReadOnly(True)
+        self.reuse_report_input.setPlaceholderText("Optional: reuse exact dates and durations from a prior report pair")
+        self.browse_reuse_report = QPushButton("Choose prior all_videos.md…")
+        self.browse_reuse_report.clicked.connect(self.choose_reuse_report)
+        reuse_row.addWidget(self.reuse_report_input, 1)
+        reuse_row.addWidget(self.browse_reuse_report)
+        form.addRow("Reuse previous data", reuse_row)
         root.addWidget(config)
 
         self.parse_label = QLabel("Choose a Markdown file to inspect its channel links.")
@@ -263,7 +275,7 @@ class ApiAnalyzerApp(QMainWindow):
         self.parse_label.setStyleSheet("background:#eaf3ff; color:#1557a0; border-radius:7px; padding:8px;")
         root.addWidget(self.parse_label)
 
-        self.quota_note = QLabel("Quota estimate: up to about 5 units per selected channel for 100 videos (ID/handle URLs). Public metadata only; API key is not saved by this app. Legacy /c/ links may require one more expensive API search.")
+        self.quota_note = QLabel("Quota estimate: roughly 5–9 API units per selected channel, depending on how many candidates are needed (ID/handle URLs). Reused metadata can lower video-list requests. Public metadata only; API key is not saved.")
         self.quota_note.setWordWrap(True)
         self.quota_note.setStyleSheet("color:#535e70; background:#fff8e7; border:1px solid #f1dfab; border-radius:7px; padding:8px;")
         root.addWidget(self.quota_note)
@@ -335,10 +347,25 @@ class ApiAnalyzerApp(QMainWindow):
             f"unrecognized lines: {self.parse_stats.unrecognized_lines}"
         )
         self.quota_note.setText(
-            f"Quota estimate: up to about {5 * len(self.selected_indices)} units for the selected set "
-            f"(about 5 per selected channel with 100 videos; ID/handle URLs). Public metadata only; "
-            "API key is not saved. Legacy /c/ links may require an extra expensive API search."
+            f"Quota estimate: about {5 * len(self.selected_indices)}–{9 * len(self.selected_indices)} units "
+            f"for selected channels (5–9 each depending on candidate count; ID/handle URLs). "
+            "Reused metadata may lower the videos.list portion; public metadata only and API key is not saved. "
+            "Legacy /c/ links may require an extra expensive API search."
         )
+
+    def choose_reuse_report(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose a previous exact-metadata report",
+            self.output_input.text(),
+            "Markdown report (all_videos.md)",
+        )
+        if not path:
+            return
+        if Path(path).name.casefold() != "all_videos.md":
+            QMessageBox.warning(self, "Choose all_videos.md", "Select the all_videos.md file from the earlier report folder.")
+            return
+        self.reuse_report_input.setText(path)
 
     def choose_output(self):
         path = QFileDialog.getExistingDirectory(self, "Choose reports folder", self.output_input.text())
@@ -367,11 +394,27 @@ class ApiAnalyzerApp(QMainWindow):
         out = Path(self.output_input.text())
         existing = [out / "channel_summaries.md", out / "all_videos.md"]
         present = [p.name for p in existing if p.exists()]
+        requested_reuse = self.reuse_report_input.text().strip()
+        reuse_path = Path(requested_reuse) if requested_reuse else out / "all_videos.md"
+        try:
+            cached_videos = api_core.load_cached_videos(reuse_path, selected_entries)
+        except (OSError, UnicodeError, ValueError) as exc:
+            QMessageBox.warning(self, "Could not read previous report", str(exc))
+            return
+        cached_count = sum(len(videos) for videos in cached_videos.values())
+        if requested_reuse and not cached_count:
+            QMessageBox.warning(
+                self,
+                "No reusable metadata found",
+                "This report pair has no matching channel rows with both an exact UTC date and duration from a trusted metadata source. No scan was started.",
+            )
+            return
         if present:
+            reuse_note = f"\n\n{cached_count} exact date+duration row(s) can be reused; the uploads list will still be checked for the 100-video target." if cached_count else "\n\nNo reusable exact date+duration rows were found."
             answer = QMessageBox.question(
                 self,
                 "Replace existing reports?",
-                "These report files already exist:\n\n" + "\n".join(present) + "\n\nReplace them with this API scan?",
+                "These report files already exist:\n\n" + "\n".join(present) + reuse_note + "\n\nReplace them with this API scan?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -382,7 +425,9 @@ class ApiAnalyzerApp(QMainWindow):
         self.progress.setRange(0, len(selected_entries))
         self.progress.setValue(0)
         self.status_label.setText(f"Starting · {len(selected_entries)} selected channel(s)")
-        self.worker = ScanWorker(selected_entries, api_key, out, self.source_path.name, self.cancel_event)
+        self.worker = ScanWorker(selected_entries, api_key, out, self.source_path.name, self.cancel_event, cached_videos)
+        if cached_count:
+            self._append_log("INFO", "REUSE_PREVIOUS_REPORT", f"Loaded {cached_count} exact date+duration video row(s); current uploads playlists will be checked and uncached IDs fetched from the API.")
         self.worker.log.connect(self._on_log)
         self.worker.progress.connect(self._on_progress)
         self.worker.completed.connect(self._on_completed)
@@ -433,7 +478,7 @@ class ApiAnalyzerApp(QMainWindow):
         self.log_view.append(f'<span style="color:#8b96a8">{stamp}</span> <span style="color:{color};font-weight:700">{html.escape(level)}</span> <span style="color:#a9b6c8">{html.escape(code)}</span> {clean}')
 
     def _set_busy(self, busy):
-        for widget in (self.key_input, self.show_key, self.file_input, self.browse_file, self.output_input, self.browse_output, self.guide_button, self.start_button):
+        for widget in (self.key_input, self.show_key, self.file_input, self.browse_file, self.output_input, self.browse_output, self.reuse_report_input, self.browse_reuse_report, self.guide_button, self.start_button):
             widget.setEnabled(not busy)
         self.review_channels_button.setEnabled(not busy and bool(self.entries))
         self.cancel_button.setEnabled(busy)
