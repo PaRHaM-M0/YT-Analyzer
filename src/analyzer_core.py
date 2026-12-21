@@ -1102,7 +1102,10 @@ def _fetch_exact_video_metadata(
                 new_errors = logger.errors[error_start:]
                 if new_errors:
                     failed_video_ids.append(video.video_id)
-                if any(classify_error(message)[0] == "RATE_LIMIT" for message in new_errors):
+                stop_codes = {"RATE_LIMIT", "LOGIN_REQUIRED"}
+                if any(classify_error(message)[0] in stop_codes for message in new_errors):
+                    # Repeated requests after a bot challenge/rate limit are unlikely
+                    # to help; preserve all remaining IDs for a later retry.
                     failed_video_ids.extend(item.video_id for item in videos[number - 1:])
                     break
     except DownloadCancelled as exc:
@@ -1370,6 +1373,21 @@ def scan_all_channels(
     for zero_index, entry in enumerate(entries):
         index = zero_index + 1
         previous = completed.get(zero_index)
+        if cancelled or (cancel_event is not None and cancel_event.is_set()):
+            cancelled = True
+            if previous is not None:
+                results.append(previous)
+                done_count += 1
+                if on_result is not None:
+                    on_result(index, previous)
+                if on_progress is not None:
+                    on_progress(done_count, total, entry.name, videos_found)
+            else:
+                skipped = ChannelResult(entry=entry)
+                skipped.status = STATUS_SKIPPED
+                skipped.error_message = "Not scanned (scan was cancelled)."
+                results.append(skipped)
+            continue
         previous_is_complete = previous is not None and (
             previous.status == STATUS_OK or
             (previous.status == STATUS_PARTIAL and not previous.error_code)
@@ -1466,23 +1484,6 @@ def scan_all_channels(
             if on_progress is not None:
                 on_progress(done_count, total, entry.name, videos_found)
             continue
-        if cancelled or (cancel_event is not None and cancel_event.is_set()):
-            cancelled = True
-            if previous is not None:
-                results.append(previous)
-                videos_found += len(previous.videos) if previous.status not in (STATUS_OK, STATUS_PARTIAL) else 0
-                done_count += 1
-                if on_result is not None:
-                    on_result(index, previous)
-                if on_progress is not None:
-                    on_progress(done_count, total, entry.name, videos_found)
-            else:
-                skipped = ChannelResult(entry=entry)
-                skipped.status = STATUS_SKIPPED
-                skipped.error_message = "Not scanned (scan was cancelled)."
-                results.append(skipped)
-            continue
-
         channel_started = time.monotonic()
         if on_log is not None:
             on_log(

@@ -51,6 +51,9 @@ class FakeYDL:
         if self.mode == "rate_limit_on_video":
             self.logger.error("HTTP Error 429: Too Many Requests")
             return None
+        if self.mode == "login_required_on_video":
+            self.logger.error("Sign in to confirm you're not a bot")
+            return None
         video_id = url.split("v=", 1)[-1]
         video_index = int(video_id.rsplit("-", 1)[-1])
         exact_date = date(2025, 1, 10) + timedelta(days=video_index)
@@ -101,6 +104,15 @@ class TestScanChannel(unittest.TestCase):
         result = core.scan_channel(self.entry)
         self.assertEqual(result.status, core.STATUS_PARTIAL)
         self.assertEqual(result.error_code, "RATE_LIMIT")
+        self.assertFalse(result.exact_dates_verified)
+        self.assertEqual(len(FakeYDL.calls), 2)  # channel list plus first video only
+        self.assertEqual(set(result.failed_video_ids), {"video-0", "video-1", "video-2"})
+
+    def test_login_challenge_stops_remaining_video_lookups_and_tracks_them_for_retry(self):
+        FakeYDL.mode = "login_required_on_video"
+        result = core.scan_channel(self.entry)
+        self.assertEqual(result.status, core.STATUS_PARTIAL)
+        self.assertEqual(result.error_code, "LOGIN_REQUIRED")
         self.assertFalse(result.exact_dates_verified)
         self.assertEqual(len(FakeYDL.calls), 2)  # channel list plus first video only
         self.assertEqual(set(result.failed_video_ids), {"video-0", "video-1", "video-2"})
