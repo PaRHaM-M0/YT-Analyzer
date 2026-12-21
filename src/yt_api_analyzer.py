@@ -183,6 +183,7 @@ class ApiAnalyzerApp(QMainWindow):
         self.source_path: Path | None = None
         self.cancel_event: threading.Event | None = None
         self.worker: ScanWorker | None = None
+        self.last_results = None
         self.started_at = 0.0
         self._build_ui()
         self._set_busy(False)
@@ -286,11 +287,15 @@ class ApiAnalyzerApp(QMainWindow):
         self.start_button = QPushButton("Start API scan")
         self.start_button.setObjectName("Start")
         self.start_button.clicked.connect(self.start_scan)
+        self.export_button = QPushButton("Export latest reports")
+        self.export_button.clicked.connect(self.export_latest_reports)
+        self.export_button.setEnabled(False)
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setObjectName("Cancel")
         self.cancel_button.clicked.connect(self.cancel_scan)
         controls.addWidget(self.guide_button)
         controls.addStretch(1)
+        controls.addWidget(self.export_button)
         controls.addWidget(self.start_button)
         controls.addWidget(self.cancel_button)
         root.addLayout(controls)
@@ -449,7 +454,29 @@ class ApiAnalyzerApp(QMainWindow):
         self.progress.setValue(done)
         self.status_label.setText(f"Channels {done}/{total} · videos {videos} · current: {name}")
 
+    def export_latest_reports(self):
+        if not self.last_results:
+            return
+        out = Path(self.output_input.text()).expanduser()
+        summary = out / "channel_summaries.md"
+        videos = out / "all_videos.md"
+        if summary.exists() or videos.exists():
+            answer = QMessageBox.question(
+                self,
+                "Replace reports?",
+                f"Overwrite the latest report files in {out}?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        summary_path, videos_path = api_core.write_reports(self.last_results, out, self.source_path.name if self.source_path else "manual export")
+        self._append_log("SUCCESS", "REPORT_EXPORTED", f"Manually exported {summary_path} and {videos_path}")
+        self.status_label.setText(f"Reports exported to {out}")
+
     def _on_completed(self, results, quota_units, search_calls, summary_path, videos_path):
+        self.last_results = results
+        self.export_button.setEnabled(bool(results))
         counts = {status: sum(result.status == status for result in results) for status in (api_core.STATUS_OK, api_core.STATUS_PARTIAL, api_core.STATUS_ERROR, api_core.STATUS_SKIPPED, api_core.STATUS_CANCELLED)}
         elapsed = time.monotonic() - self.started_at
         self.progress.setValue(self.progress.maximum())
@@ -481,6 +508,7 @@ class ApiAnalyzerApp(QMainWindow):
         for widget in (self.key_input, self.show_key, self.file_input, self.browse_file, self.output_input, self.browse_output, self.reuse_report_input, self.browse_reuse_report, self.guide_button, self.start_button):
             widget.setEnabled(not busy)
         self.review_channels_button.setEnabled(not busy and bool(self.entries))
+        self.export_button.setEnabled(not busy and bool(self.last_results))
         self.cancel_button.setEnabled(busy)
 
     def closeEvent(self, event):

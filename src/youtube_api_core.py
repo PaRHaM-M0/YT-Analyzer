@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import statistics
 import threading
 import time
 from dataclasses import dataclass, field
@@ -21,6 +22,10 @@ EXCLUDE_BELOW_SECONDS = 65
 LOW_DURATION_WEIGHT_BELOW_SECONDS = 150
 SHORT_SHARE_CUTOFF_SECONDS = 180
 LOW_DURATION_MULTIPLIER = 0.5
+SHORT_TAG_DURATION_MAX_SECONDS = 180
+RECENT_MEDIAN_WINDOW = 20
+RECENT_MEDIAN_MINIMUM = 15
+SHORT_TAG_RE = re.compile(r"(?<![\w])#shorts?(?![\w])", re.IGNORECASE)
 MIN_REQUEST_INTERVAL_SECONDS = 0.5
 PAGE_SIZE = 50
 WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -64,6 +69,8 @@ class VideoInfo:
     upload_date: Optional[date] = None
     duration_seconds: Optional[int] = None
     analysis_weight: float = 1.0
+    is_live: Optional[bool] = None
+    has_short_marker: Optional[bool] = None
 
 
 @dataclass
@@ -74,6 +81,9 @@ class ChannelResult:
     candidate_count: int = 0
     candidate_limit: int = BASE_CANDIDATE_VIDEOS
     excluded_under_65: int = 0
+    excluded_live: int = 0
+    excluded_tagged_shorts: int = 0
+    unclassified_candidates: int = 0
     status: str = STATUS_SKIPPED
     error_code: str = ""
     error_message: str = ""
@@ -298,6 +308,28 @@ def load_cached_videos(report_path: str | Path, entries: list[ChannelEntry]) -> 
     return {key: videos for key, videos in imported.items() if videos}
 
 
+def _is_live_or_replay(resource: dict) -> Optional[bool]:
+    """Detect live broadcasts/replays via YouTube's live metadata, not title guesses."""
+    if not isinstance(resource, dict):
+        return None
+    snippet = resource.get("snippet", {})
+    broadcast = snippet.get("liveBroadcastContent") if isinstance(snippet, dict) else None
+    if resource.get("liveStreamingDetails") or str(broadcast or "").casefold() in {"live", "upcoming"}:
+        return True
+    return False if broadcast is not None else None
+
+
+def _has_short_tag(resource: dict, fallback_title: str = "") -> Optional[bool]:
+    snippet = resource.get("snippet", {}) if isinstance(resource, dict) else {}
+    if not isinstance(snippet, dict):
+        return None
+    title = snippet.get("title") or fallback_title
+    description = snippet.get("description")
+    if SHORT_TAG_RE.search(str(title)) or (description is not None and SHORT_TAG_RE.search(str(description))):
+        return True
+    return False if description is not None else None
+
+
 class YouTubeAPIError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
@@ -415,7 +447,7 @@ class YouTubeDataAPI:
             candidates = [item for item in response.get("items", []) if isinstance(item, dict) and item.get("id", {}).get("channelId")]
             matches = [item for item in candidates if str(item.get("snippet", {}).get("title", "")).casefold() == entry.name.casefold()]
             if len(matches) != 1:
-                raise YouTubeAPIError("AMBIGUOUS_LEGACY_CHANNEL_URL", "Could not uniquely match this /c/ URL. Replace it with an @handle or /channel/UC… URL.")
+                raise YouTubeAPIError("AMBIGUOUS_LEGACY_CHANNEL_URL", f"Legacy /c/{parts[1]} URL for {entry.name} did not uniquely resolve through YouTube search. No channel ID was assumed; replace it with the verified @handle or /channel/UC… URL.")
             params = {"id": matches[0]["id"]["channelId"], "part": "snippet,contentDetails"}
         else:
             raise YouTubeAPIError("UNSUPPORTED_CHANNEL_URL", "Use @handle, /channel/UC…, /user/, or an unambiguous legacy /c/ URL.")
@@ -505,7 +537,7 @@ class YouTubeDataAPI:
                 while True:
                     pending = [
                         video_id for video_id, _ in rows
-                        if video_id not in cached_by_id and video_id not in details and video_id not in requested_ids
+                        if video_id not in details and video_id not in requested_ids
                     ]
                     if not pending:
                         return
@@ -513,7 +545,7 @@ class YouTubeDataAPI:
                         raise InterruptedError("Cancelled while retrieving video metadata.")
                     batch = pending[:PAGE_SIZE]
                     requested_ids.update(batch)
-                    response = self._get("videos", {"part": "snippet,contentDetails", "id": ",".join(batch)})
+                    response = self._get("videos", {"part": "snippet,contentDetails,liveStreamingDetails", "id": ",".join(batch)})
                     for item in response.get("items", []):
                         if isinstance(item, dict) and item.get("id"):
                             details[str(item["id"])] = item
@@ -539,14 +571,24 @@ class YouTubeDataAPI:
             conservative_share = (under_180 + unknown_initial) / len(initial_durations) if initial_durations else 0.0
             result.candidate_limit = self._candidate_limit(max(under_180_share, conservative_share))
 
+            def is_eligible_candidate(video_id: str, playlist_title: str) -> bool:
+                duration = duration_for(video_id)
+                resource = details.get(video_id)
+                if duration is None or duration < EXCLUDE_BELOW_SECONDS or resource is None:
+                    return False
+                live = _is_live_or_replay(resource)
+                if live is None or live:
+                    return False
+                tagged = _has_short_tag(resource, playlist_title)
+                if duration <= SHORT_TAG_DURATION_MAX_SECONDS and tagged is not False:
+                    return False
+                return True
+
             def eligible_count() -> int:
-                return sum(
-                    (duration := duration_for(video_id)) is not None and duration >= EXCLUDE_BELOW_SECONDS
-                    for video_id, _ in rows
-                )
+                return sum(is_eligible_candidate(video_id, title) for video_id, title in rows)
 
             # Request more recent candidates only as needed to reach 100 qualifying
-            # videos, never exceeding the duration-share-based cap.
+            # non-live videos, never exceeding the duration-share-based cap.
             while len(rows) < result.candidate_limit and eligible_count() < BASE_CANDIDATE_VIDEOS and not playlist_exhausted:
                 extend_candidates(min(result.candidate_limit, len(rows) + 20))
                 fetch_new_details()
@@ -555,9 +597,26 @@ class YouTubeDataAPI:
             result.candidate_count = len(all_candidate_videos)
             excluded = [video for video in all_candidate_videos if video.duration_seconds is not None and video.duration_seconds < EXCLUDE_BELOW_SECONDS]
             unknown_duration = [video for video in all_candidate_videos if video.duration_seconds is None]
+            excluded_live = [video for video in all_candidate_videos if video.is_live is True]
+            excluded_tagged_shorts = [
+                video for video in all_candidate_videos
+                if video.duration_seconds is not None
+                and EXCLUDE_BELOW_SECONDS <= video.duration_seconds <= SHORT_TAG_DURATION_MAX_SECONDS
+                and video.has_short_marker is True
+                and video.is_live is False
+            ]
+            unknown_classification = [
+                video for video in all_candidate_videos
+                if video.duration_seconds is not None
+                and video.duration_seconds >= EXCLUDE_BELOW_SECONDS
+                and (video.is_live is None or (video.duration_seconds <= SHORT_TAG_DURATION_MAX_SECONDS and video.has_short_marker is None))
+            ]
             eligible = [
                 video for video in all_candidate_videos
-                if video.duration_seconds is not None and video.duration_seconds >= EXCLUDE_BELOW_SECONDS
+                if video.duration_seconds is not None
+                and video.duration_seconds >= EXCLUDE_BELOW_SECONDS
+                and video.is_live is False
+                and (video.duration_seconds > SHORT_TAG_DURATION_MAX_SECONDS or video.has_short_marker is False)
             ]
             # Use exact UTC publication dates both to select the newest eligible
             # 100 and to assign recency weights; undated rows fall into the oldest band.
@@ -569,6 +628,9 @@ class YouTubeDataAPI:
                 video.analysis_weight = recency * length
             result.videos = eligible
             result.excluded_under_65 = len(excluded) + len(unknown_duration)
+            result.excluded_live = len(excluded_live)
+            result.excluded_tagged_shorts = len(excluded_tagged_shorts)
+            result.unclassified_candidates = len(unknown_classification)
             result.failed_video_ids = [video.video_id for video in eligible if video.upload_date is None]
 
             if unknown_duration:
@@ -576,6 +638,11 @@ class YouTubeDataAPI:
                 result.error_code = "VIDEO_DURATION_MISSING"
                 result.error_message = f"Duration metadata was missing for {len(unknown_duration)} candidate(s); those items could not be classified against the 65-second threshold."
                 result.error_count = len(unknown_duration)
+            elif unknown_classification:
+                result.status = STATUS_PARTIAL
+                result.error_code = "VIDEO_CLASSIFICATION_MISSING"
+                result.error_message = f"Live/Shorts classification fields were missing for {len(unknown_classification)} candidate(s); they were excluded rather than assumed to be long-form."
+                result.error_count = len(unknown_classification)
             elif result.failed_video_ids:
                 result.status = STATUS_PARTIAL
                 result.error_code = "VIDEO_METADATA_MISSING"
@@ -599,8 +666,9 @@ class YouTubeDataAPI:
                     "CHANNEL_API_COMPLETE",
                     f"{entry.name}: checked {result.candidate_count}/{result.candidate_limit} candidates; "
                     f"reused exact date+duration metadata for {sum(video_id in cached_by_id for video_id, _ in rows)} row(s); "
-                    f"excluded {result.excluded_under_65} under-65s/unknown-duration item(s); "
-                    f"analyzed {len(eligible)} eligible video(s); {len(eligible) - len(result.failed_video_ids)} exact dates; "
+                    f"excluded {result.excluded_under_65} under-65s/unknown-duration item(s), "
+                    f"{result.excluded_live} live/replay item(s), and {result.excluded_tagged_shorts} <=180s #short(s) item(s); "
+                    f"unclassified={result.unclassified_candidates}; analyzed {len(eligible)} eligible video(s); {len(eligible) - len(result.failed_video_ids)} exact dates; "
                     f"known under-180s share in initial sample={under_180_share:.0%}; "
                     f"unknown durations treated conservatively as under-180s for the cap ({unknown_initial}).",
                 )
@@ -625,7 +693,10 @@ class YouTubeDataAPI:
         for video_id, playlist_title in rows:
             if video_id in cached:
                 prior = cached[video_id]
-                videos.append(VideoInfo(prior.video_id, prior.title or playlist_title, prior.url, prior.upload_date, prior.duration_seconds))
+                resource = details.get(video_id)
+                live = _is_live_or_replay(resource) if resource is not None else None
+                tagged = _has_short_tag(resource, playlist_title) if resource is not None else None
+                videos.append(VideoInfo(prior.video_id, prior.title or playlist_title, prior.url, prior.upload_date, prior.duration_seconds, prior.analysis_weight, live, tagged))
                 continue
             resource = details.get(video_id, {})
             snippet = resource.get("snippet", {})
@@ -636,6 +707,8 @@ class YouTubeDataAPI:
                 url=f"https://www.youtube.com/watch?v={video_id}",
                 upload_date=parse_published_at(str(snippet.get("publishedAt") or "")),
                 duration_seconds=parse_iso_duration(str(content.get("duration") or "")),
+                is_live=_is_live_or_replay(resource),
+                has_short_marker=_has_short_tag(resource, playlist_title),
             ))
         return videos
 
@@ -757,15 +830,30 @@ def _weighted_duration(videos: list[VideoInfo]) -> Optional[float]:
     ])
 
 
+def _recent_videos(videos: list[VideoInfo]) -> list[VideoInfo]:
+    dated = sorted((v for v in videos if v.upload_date is not None), key=lambda v: v.upload_date, reverse=True)
+    return dated[:RECENT_MEDIAN_WINDOW]
+
+
+def _recent_median_duration(videos: list[VideoInfo]) -> Optional[float]:
+    durations = [float(v.duration_seconds) for v in _recent_videos(videos) if v.duration_seconds is not None]
+    return float(statistics.median(durations)) if len(durations) >= RECENT_MEDIAN_MINIMUM else None
+
+
+def _recent_median_gap(videos: list[VideoInfo]) -> Optional[float]:
+    recent = sorted(_recent_videos(videos), key=lambda v: v.upload_date)
+    gaps = [(current.upload_date - previous.upload_date).days for previous, current in zip(recent, recent[1:])]
+    return float(statistics.median(gaps)) if len(gaps) >= RECENT_MEDIAN_MINIMUM - 1 else None
+
+
 def _format_gap_summary(videos: list[VideoInfo]) -> str:
     gaps, mean_gap, q1, q3 = _gap_data(videos)
+    median_gap = _recent_median_gap(videos)
     if mean_gap is None:
         return "Insufficient dated uploads"
-    if q1 is None or q3 is None:
-        middle = ""
-    else:
-        middle = f"; middle 50% {q1:g}–{q3:g}d"
-    return f"Weighted mean {mean_gap:.1f}d{middle}"
+    middle = f"; middle 50% {q1:g}–{q3:g}d" if q1 is not None and q3 is not None else ""
+    median_text = f"; recent median ({min(len(_recent_videos(videos)), RECENT_MEDIAN_WINDOW)} videos) {median_gap:g}d" if median_gap is not None else "; recent median unavailable (<15 dated videos)"
+    return f"Weighted mean {mean_gap:.1f}d{middle}{median_text}"
 
 
 def _format_observed_range(videos: list[VideoInfo]) -> str:
@@ -794,11 +882,13 @@ def write_reports(results: list[ChannelResult], output_dir: str | Path, source_n
     # The summary file intentionally contains only one table: no metadata
     # preamble, repeated channel-detail section, or trailing list.
     summary_lines = [
-        "| # | Channel | Weighted avg duration | Latest upload (UTC) | Estimated cadence | Top upload weekdays (weighted) | Typical gap (weighted) | Observed gap range |",
-        "|---:|---|---:|---|---|---|---|---|",
+        "| # | Channel | Weighted avg duration | Recent median duration (15–20 eligible videos) | Latest upload (UTC) | Estimated cadence | Top upload weekdays (weighted) | Typical gap (weighted + recent median) | Observed gap range |",
+        "|---:|---|---:|---:|---|---|---|---|---|",
     ]
     for index, result in enumerate(results, 1):
         duration = _format_duration(_weighted_duration(result.videos))
+        recent_median = _recent_median_duration(result.videos)
+        recent_duration_text = _format_duration(recent_median) if recent_median is not None else "Unavailable (<15)"
         exact_dates = [video.upload_date for video in result.videos if video.upload_date is not None]
         latest = max(exact_dates).isoformat() if exact_dates else "Unknown"
         _, weighted_gap, _, _ = _gap_data(result.videos)
@@ -818,7 +908,7 @@ def write_reports(results: list[ChannelResult], output_dir: str | Path, source_n
         elif result.status == STATUS_CANCELLED:
             cadence += " · Cancelled"
         summary_lines.append(
-            f"| {index} | {_channel_link(result)} | {duration} | {latest} | {cadence} | "
+            f"| {index} | {_channel_link(result)} | {duration} | {recent_duration_text} | {latest} | {cadence} | "
             f"{_top_weekdays(result.videos)} | {_format_gap_summary(result.videos)} | {_format_observed_range(result.videos)} |"
         )
     summary_path.write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
@@ -828,7 +918,9 @@ def write_reports(results: list[ChannelResult], output_dir: str | Path, source_n
     video_lines = [
         "# All Videos", "", f"- Generated: {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S UTC}",
         "- Date source: YouTube Data API v3 `snippet.publishedAt` (public publication timestamp)",
-        "- Date display: UTC calendar day", "- Videos shorter than 65 seconds are excluded; duration is only a proxy and does not identify every official YouTube Short.",
+        "- Date display: UTC calendar day", "- Shorts/live filtering: uploads playlist + `liveBroadcastContent`/`liveStreamingDetails`; <=180s items with #short/#shorts in title/description are excluded. Unmarked Shorts cannot be reliably identified from Data API metadata; duration is only a fallback signal.",
+        "- UULF: the YouTube web filter is not exposed as a supported YouTube Data API v3 uploads filter, so this app does not treat it as a reliable API solution or scrape it; metadata checks above are the fallback and limitation.",
+        "- Videos shorter than 65 seconds are excluded; duration is only a proxy and does not identify every official YouTube Short.",
         "- Weighting: recency weight × duration weight; newest 15 eligible videos weight 4, next 30 weight 3, next 30 weight 2, remainder weight 1; 65–under-150s duration weight is 0.5 (otherwise 1.0).",
         f"- Videos: {total_videos} · Unknown publication dates: {unknown_dates}", "",
     ]
