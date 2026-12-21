@@ -10,9 +10,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 try:
     from PySide6.QtWidgets import QApplication, QMainWindow
     from yt_analyzer import AnalyzerApp
+    from yt_api_analyzer import ApiAnalyzerApp
     QT_IMPORT_ERROR = None
 except ImportError as exc:  # some Linux runners lack Qt's system OpenGL library
-    QApplication = QMainWindow = AnalyzerApp = None
+    QApplication = QMainWindow = AnalyzerApp = ApiAnalyzerApp = None
     QT_IMPORT_ERROR = str(exc)
 
 
@@ -24,15 +25,26 @@ class TestPySide6Application(unittest.TestCase):
 
     def setUp(self):
         self.window = AnalyzerApp()
+        self.api_window = ApiAnalyzerApp()
 
     def tearDown(self):
         self.window.close()
         self.window.deleteLater()
+        self.api_window.close()
+        self.api_window.deleteLater()
         self.qt_app.processEvents()
 
     def test_is_native_pyside6_main_window(self):
         self.assertIsInstance(self.window, QMainWindow)
         self.assertEqual(self.window.windowTitle(), "YouTube Channel Analyzer")
+
+    def test_separate_api_edition_has_masked_key_and_no_ytdlp_requirement(self):
+        self.assertIsInstance(self.api_window, QMainWindow)
+        self.assertIn("Data API", self.api_window.windowTitle())
+        self.assertTrue(self.api_window.key_input.isEnabled())
+        self.assertEqual(self.api_window.key_input.echoMode(), self.api_window.key_input.EchoMode.Password)
+        self.assertTrue(self.api_window.start_button.isEnabled())
+        self.assertEqual(self.api_window.guide_button.text(), "Open API-key setup guide")
 
     def test_cancel_button_exists_and_is_disabled_until_scan(self):
         self.assertEqual(self.window.cancel_button.text(), "Cancel")

@@ -13,6 +13,7 @@ artifacts/
 
 # Generated reports (program output)
 reports/
+api_reports/
 channel_summaries.md
 all_videos.md
 
