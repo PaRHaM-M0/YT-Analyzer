@@ -69,21 +69,24 @@ jobs:
           Copy-Item requirements.txt, setup_dependencies.bat $root/
           python -m pip download --only-binary=:all: -r requirements.txt -d "$root/wheelhouse"
           Compress-Archive -Path $root -DestinationPath YouTubeChannelAnalyzer-dependencies.zip
-      - name: Stage Data API code ZIP
+      - name: Stage Data API source ZIP
         shell: pwsh
         run: |
           $root = "staging-api/YouTubeChannelAnalyzer-DataAPI"
           New-Item -ItemType Directory -Force -Path "$root/src", "$root/docs", "$root/tests" | Out-Null
-          Copy-Item README-API.md, requirements-api.txt, run_api.bat $root/
+          Copy-Item README-API.md, SECURITY-API.md, requirements-api.txt $root/
           Copy-Item src/yt_api_analyzer.py, src/youtube_api_core.py "$root/src/"
           Copy-Item docs/YOUTUBE_DATA_API_KEY_GUIDE.md "$root/docs/"
           Copy-Item tests/test_youtube_api_core.py "$root/tests/"
-          Compress-Archive -Path $root -DestinationPath YouTubeChannelAnalyzer-DataAPI-code.zip
-      - name: Upload Data API code ZIP
+          Compress-Archive -Path $root -DestinationPath YouTubeChannelAnalyzer-DataAPI-source.zip
+          (Get-FileHash YouTubeChannelAnalyzer-DataAPI-source.zip -Algorithm SHA256).Hash.ToLowerInvariant() | Out-File YouTubeChannelAnalyzer-DataAPI-source.zip.sha256 -Encoding ascii
+      - name: Upload Data API source ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: YouTubeChannelAnalyzer-DataAPI-code
-          path: YouTubeChannelAnalyzer-DataAPI-code.zip
+          name: YouTubeChannelAnalyzer-DataAPI-source
+          path: |
+            YouTubeChannelAnalyzer-DataAPI-source.zip
+            YouTubeChannelAnalyzer-DataAPI-source.zip.sha256
           if-no-files-found: error
       - name: Upload code ZIP
         uses: actions/upload-artifact@v4
