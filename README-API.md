@@ -7,7 +7,7 @@ A separate PySide6 app that reads a Markdown channel list and uses the official 
 1. Install Python 3.10+.
 2. Run `run_api.bat`. It checks only for PySide6 Essentials; it does not require yt-dlp.
 3. Follow [the complete API key guide](docs/YOUTUBE_DATA_API_KEY_GUIDE.md).
-4. Paste your key into the app, choose an input `.md`, choose an output folder, and click **Start API scan**.
+4. Paste your key into the app, choose an input `.md`, use **Review channels…** to select the channels to scan (all are selected by default), choose an output folder, and click **Start API scan**.
 
 The app does not save or log the API key. Public publication timestamps come from `snippet.publishedAt` and are displayed as UTC dates. If a timestamp is not returned, the report says `Unknown` rather than estimating it. A maximum of 100 recent videos is requested per channel.
 

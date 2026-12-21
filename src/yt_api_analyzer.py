@@ -10,10 +10,13 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
+    QDialog,
     QFileDialog,
     QFormLayout,
+    QHeaderView,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -22,6 +25,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -32,6 +37,109 @@ import youtube_api_core as api_core  # noqa: E402
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 GUIDE_PATH = APP_ROOT / "docs" / "YOUTUBE_DATA_API_KEY_GUIDE.md"
+
+
+class ChannelSelectionDialog(QDialog):
+    """Six-column checkbox grid for choosing which parsed channels to scan."""
+
+    COLUMN_COUNT = 6
+
+    def __init__(self, entries, selected_indices, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Review and select channels")
+        self.resize(1120, 700)
+        self.setMinimumSize(860, 540)
+        self.entries = list(entries)
+        self.selected_indices = set(selected_indices)
+        self.setStyleSheet("""
+            QDialog { background:#f5f6fa; color:#20232b; font-family:'Segoe UI'; }
+            QTableWidget { background:#fff; border:1px solid #dfe3eb; border-radius:8px; gridline-color:#e7eaf0; }
+            QHeaderView::section { background:#edf2f9; color:#485466; padding:8px; border:0; border-right:1px solid #dfe3eb; font-weight:600; }
+            QPushButton { background:#fff; border:1px solid #d8dce5; border-radius:7px; padding:8px 13px; font-weight:600; }
+            QPushButton:hover { background:#edf4ff; }
+            QPushButton#Apply { color:white; background:#1677e8; border-color:#1677e8; }
+            QLabel#SelectedCount { color:#1557a0; font-weight:700; }
+        """)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 15, 16, 14)
+        root.setSpacing(10)
+        intro = QLabel("Choose which channels to include. All parsed channels are selected by default; click a cell to toggle it.")
+        intro.setWordWrap(True)
+        root.addWidget(intro)
+
+        self.table = QTableWidget(self)
+        self.table.setColumnCount(self.COLUMN_COUNT)
+        self.table.setHorizontalHeaderLabels([f"Column {index}" for index in range(1, self.COLUMN_COUNT + 1)])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(True)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setMinimumHeight(380)
+        self.table.setRowCount((len(self.entries) + self.COLUMN_COUNT - 1) // self.COLUMN_COUNT)
+        for index, entry in enumerate(self.entries):
+            row, column = divmod(index, self.COLUMN_COUNT)
+            display_handle = entry.handle or entry.url
+            item = QTableWidgetItem(f"{entry.name}\n{display_handle}")
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if index in self.selected_indices else Qt.CheckState.Unchecked)
+            item.setData(Qt.ItemDataRole.UserRole, index)
+            item.setToolTip(f"{entry.url}\nCategory: {entry.category}")
+            self.table.setItem(row, column, item)
+            self.table.setRowHeight(row, 62)
+        self.table.itemChanged.connect(self._update_count)
+        root.addWidget(self.table, 1)
+
+        footer = QHBoxLayout()
+        self.select_all_button = QPushButton("Select all")
+        self.select_all_button.clicked.connect(lambda: self._set_all(True))
+        self.deselect_all_button = QPushButton("Deselect all")
+        self.deselect_all_button.clicked.connect(lambda: self._set_all(False))
+        footer.addWidget(self.select_all_button)
+        footer.addWidget(self.deselect_all_button)
+        self.count_label = QLabel()
+        self.count_label.setObjectName("SelectedCount")
+        footer.addWidget(self.count_label)
+        footer.addStretch(1)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.reject)
+        self.apply_button = QPushButton("Apply selection")
+        self.apply_button.setObjectName("Apply")
+        self.apply_button.clicked.connect(self._apply)
+        footer.addWidget(self.cancel_button)
+        footer.addWidget(self.apply_button)
+        root.addLayout(footer)
+        self._update_count()
+
+    def _set_all(self, checked):
+        self.table.blockSignals(True)
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for row in range(self.table.rowCount()):
+            for column in range(self.table.columnCount()):
+                item = self.table.item(row, column)
+                if item is not None:
+                    item.setCheckState(state)
+        self.table.blockSignals(False)
+        self._update_count()
+
+    def _update_count(self, *_):
+        selected = 0
+        indices = set()
+        for row in range(self.table.rowCount()):
+            for column in range(self.table.columnCount()):
+                item = self.table.item(row, column)
+                if item is not None and item.checkState() == Qt.CheckState.Checked:
+                    selected += 1
+                    indices.add(int(item.data(Qt.ItemDataRole.UserRole)))
+        self.selected_indices = indices
+        self.count_label.setText(f"Selected: {selected} / {len(self.entries)}")
+
+    def _apply(self):
+        self._update_count()
+        self.accept()
+
+
 class ScanWorker(QThread):
     log = Signal(str, str, str)
     progress = Signal(int, int, str, int)
@@ -68,6 +176,7 @@ class ApiAnalyzerApp(QMainWindow):
         self.resize(1080, 800)
         self.setMinimumSize(850, 650)
         self.entries = []
+        self.selected_indices: set[int] = set()
         self.parse_stats = None
         self.source_path: Path | None = None
         self.cancel_event: threading.Event | None = None
@@ -131,8 +240,12 @@ class ApiAnalyzerApp(QMainWindow):
         self.file_input.setPlaceholderText("Select a Markdown file containing YouTube channel links")
         self.browse_file = QPushButton("Choose .md…")
         self.browse_file.clicked.connect(self.choose_file)
+        self.review_channels_button = QPushButton("Review channels…")
+        self.review_channels_button.clicked.connect(self.review_channels)
+        self.review_channels_button.setEnabled(False)
         file_row.addWidget(self.file_input, 1)
         file_row.addWidget(self.browse_file)
+        file_row.addWidget(self.review_channels_button)
         form.addRow("Channel list", file_row)
 
         out_row = QHBoxLayout()
@@ -150,10 +263,10 @@ class ApiAnalyzerApp(QMainWindow):
         self.parse_label.setStyleSheet("background:#eaf3ff; color:#1557a0; border-radius:7px; padding:8px;")
         root.addWidget(self.parse_label)
 
-        note = QLabel("Quota estimate: up to about 5 units per channel for 100 videos (ID/handle URLs). Public metadata only; API key is not saved by this app. Legacy /c/ links may require one more expensive API search.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color:#535e70; background:#fff8e7; border:1px solid #f1dfab; border-radius:7px; padding:8px;")
-        root.addWidget(note)
+        self.quota_note = QLabel("Quota estimate: up to about 5 units per selected channel for 100 videos (ID/handle URLs). Public metadata only; API key is not saved by this app. Legacy /c/ links may require one more expensive API search.")
+        self.quota_note.setWordWrap(True)
+        self.quota_note.setStyleSheet("color:#535e70; background:#fff8e7; border:1px solid #f1dfab; border-radius:7px; padding:8px;")
+        root.addWidget(self.quota_note)
 
         controls = QHBoxLayout()
         self.guide_button = QPushButton("Open API-key setup guide")
@@ -196,13 +309,36 @@ class ApiAnalyzerApp(QMainWindow):
             return
         self.source_path = Path(path)
         self.entries = entries
+        self.selected_indices = set(range(len(entries)))
         self.parse_stats = stats
         self.file_input.setText(path)
-        self.parse_label.setText(
-            f"Parsed {len(entries)} unique channel(s) · duplicates skipped: {stats.duplicates_skipped} · "
-            f"non-channel URLs skipped: {stats.non_channel_urls_skipped} · unrecognized lines: {stats.unrecognized_lines}"
-        )
+        self.review_channels_button.setEnabled(bool(entries))
+        self._update_channel_selection_label()
         self._append_log("INFO", "INPUT_PARSED", f"Loaded {len(entries)} unique channels from {self.source_path.name}.")
+
+    def review_channels(self):
+        if not self.entries:
+            return
+        dialog = ChannelSelectionDialog(self.entries, self.selected_indices, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.selected_indices = dialog.selected_indices
+            self._update_channel_selection_label()
+            self._append_log("INFO", "CHANNEL_SELECTION", f"Selected {len(self.selected_indices)} of {len(self.entries)} channel(s).")
+
+    def _update_channel_selection_label(self):
+        if self.parse_stats is None:
+            return
+        self.parse_label.setText(
+            f"Parsed {len(self.entries)} unique channel(s) · selected: {len(self.selected_indices)} · "
+            f"duplicates skipped: {self.parse_stats.duplicates_skipped} · "
+            f"non-channel URLs skipped: {self.parse_stats.non_channel_urls_skipped} · "
+            f"unrecognized lines: {self.parse_stats.unrecognized_lines}"
+        )
+        self.quota_note.setText(
+            f"Quota estimate: up to about {5 * len(self.selected_indices)} units for the selected set "
+            f"(about 5 per selected channel with 100 videos; ID/handle URLs). Public metadata only; "
+            "API key is not saved. Legacy /c/ links may require an extra expensive API search."
+        )
 
     def choose_output(self):
         path = QFileDialog.getExistingDirectory(self, "Choose reports folder", self.output_input.text())
@@ -218,6 +354,10 @@ class ApiAnalyzerApp(QMainWindow):
     def start_scan(self):
         if not self.entries or self.source_path is None:
             QMessageBox.warning(self, "Choose input", "Select a Markdown channel-list file first.")
+            return
+        selected_entries = [entry for index, entry in enumerate(self.entries) if index in self.selected_indices]
+        if not selected_entries:
+            QMessageBox.warning(self, "No channels selected", "Select at least one channel with Review channels… before scanning.")
             return
         api_key = self.key_input.text().strip()
         if not api_key:
@@ -239,17 +379,17 @@ class ApiAnalyzerApp(QMainWindow):
                 return
         self.cancel_event = threading.Event()
         self.started_at = time.monotonic()
-        self.progress.setRange(0, len(self.entries))
+        self.progress.setRange(0, len(selected_entries))
         self.progress.setValue(0)
-        self.status_label.setText(f"Starting · {len(self.entries)} channel(s)")
-        self.worker = ScanWorker(self.entries, api_key, out, self.source_path.name, self.cancel_event)
+        self.status_label.setText(f"Starting · {len(selected_entries)} selected channel(s)")
+        self.worker = ScanWorker(selected_entries, api_key, out, self.source_path.name, self.cancel_event)
         self.worker.log.connect(self._on_log)
         self.worker.progress.connect(self._on_progress)
         self.worker.completed.connect(self._on_completed)
         self.worker.failed.connect(self._on_failed)
         self.worker.start()
         self._set_busy(True)
-        self._append_log("INFO", "SCAN_START", f"Starting API scan for {len(self.entries)} channel(s). Key is not logged or saved.")
+        self._append_log("INFO", "SCAN_START", f"Starting API scan for {len(selected_entries)} selected channel(s). Key is not logged or saved.")
 
     def cancel_scan(self):
         if self.cancel_event is not None and not self.cancel_event.is_set():
@@ -295,6 +435,7 @@ class ApiAnalyzerApp(QMainWindow):
     def _set_busy(self, busy):
         for widget in (self.key_input, self.show_key, self.file_input, self.browse_file, self.output_input, self.browse_output, self.guide_button, self.start_button):
             widget.setEnabled(not busy)
+        self.review_channels_button.setEnabled(not busy and bool(self.entries))
         self.cancel_button.setEnabled(busy)
 
     def closeEvent(self, event):
